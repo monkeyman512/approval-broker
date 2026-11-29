@@ -1,6 +1,6 @@
 #!/bin/bash
 # Enter the broker's secrets and Discord IDs, then start it. The approver runs
-# this as root on the broker host, at its console. The agent never sees these values.
+# this as root on the broker host (over SSH or at the console). The agent never sees these values.
 #
 # The IDs go to /etc/approval-broker/discord.toml, so config.toml must contain
 #   discord_file = "/etc/approval-broker/discord.toml"
