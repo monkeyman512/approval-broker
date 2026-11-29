@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Ask the approval broker to run a privileged command, and wait for the result.
+
+Standard library only. Settings come from flags or the environment:
+  APPROVAL_BROKER_URL    e.g. http://<broker-hostname>:8787
+  APPROVAL_BROKER_TOKEN  optional bearer token (it only allows submitting requests)
+
+Examples:
+  request-elevated list
+  request-elevated run --action restart-service -p service=nginx --reason "nginx config changed"
+  request-elevated run --raw --reason "check disk health" -- smartctl -a /dev/sda
+  request-elevated run --detach ...        # print the request ID and return
+  request-elevated status <id> --wait      # wait for a detached request
+
+Exit codes: the command's own exit code when it ran; 77 denied; 78 expired;
+65 request rejected; 69 broker unavailable or error; 70 command failed to start or timed out.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+EX_DATAERR, EX_UNAVAILABLE, EX_SOFTWARE, EX_DENIED, EX_EXPIRED = 65, 69, 70, 77, 78
+TERMINAL = {"succeeded", "failed", "denied", "expired", "error"}
+
+
+class BrokerError(Exception):
+    def __init__(self, message: str, code: int) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def call(base: str, token: str, method: str, path: str, body: dict | None = None, timeout: float = 70) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(base.rstrip("/") + path, data=data, method=method)
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.load(e).get("error", e.reason)
+        except Exception:  # noqa: BLE001
+            message = e.reason
+        code = EX_DATAERR if e.code in (400, 404) else EX_UNAVAILABLE
+        raise BrokerError(f"broker returned {e.code}: {message}", code) from None
+    except (urllib.error.URLError, OSError) as e:
+        raise BrokerError(f"cannot reach broker at {base}: {e}", EX_UNAVAILABLE) from None
+
+
+def say(msg: str) -> None:
+    print(f"request-elevated: {msg}", file=sys.stderr, flush=True)
+
+
+def wait_for(base: str, token: str, view: dict, max_wait: float | None) -> dict:
+    started = time.monotonic()
+    shown = view["status"]
+    while view["status"] not in TERMINAL:
+        if max_wait is not None and time.monotonic() - started >= max_wait:
+            say(f"stopped waiting; request {view['id']} is still {view['status']}. "
+                f"Check later with: request-elevated status {view['id']} --wait")
+            return view
+        view = call(base, token, "GET", f"/v1/requests/{view['id']}?wait=50")
+        if view["status"] != shown:
+            shown = view["status"]
+            say(f"request {view['id']} is now {shown}")
+    return view
+
+
+def finish(view: dict) -> int:
+    status = view["status"]
+    result = view.get("result")
+    if result:
+        sys.stdout.write(result.get("stdout", ""))
+        sys.stderr.write(result.get("stderr", ""))
+        if result.get("truncated"):
+            say("output was truncated by the broker")
+    if status in ("succeeded", "failed"):
+        if result and result.get("error"):
+            say(result["error"])
+        if result and result.get("exit_code") is not None and not result.get("error"):
+            return int(result["exit_code"])
+        return EX_SOFTWARE
+    if status == "denied":
+        say(f"request {view['id']} was denied")
+        return EX_DENIED
+    if status == "expired":
+        say(f"request {view['id']} expired without a decision")
+        return EX_EXPIRED
+    if status == "error":
+        say(f"request {view['id']} failed: {view.get('note', '')}")
+        return EX_UNAVAILABLE
+    return 0  # still pending/running after --max-wait
+
+
+def cmd_list(args) -> int:
+    info = call(args.url, args.token, "GET", "/v1/actions")
+    for a in info["actions"]:
+        print(f"{a['name']}: {a['description']}")
+        print(f"    argv: {json.dumps(a['argv'])}   run_as: {a['run_as'] or 'broker user'}")
+        for name, p in a["params"].items():
+            print(f"    -p {name}=VALUE   must match /{p['pattern']}/  {p['description']}")
+    raw = info["raw"]
+    print(f"\nfree-form (--raw) commands: {'enabled, run as ' + (raw['run_as'] or 'broker user') if raw['enabled'] else 'disabled'}")
+    if raw["enabled"] and raw["allowed_executables"]:
+        print(f"    allowed executables: {', '.join(raw['allowed_executables'])}")
+    print(f"requests expire after {info['request_ttl_seconds']}s without a decision")
+    return 0
+
+
+def cmd_run(args) -> int:
+    body: dict = {"reason": args.reason}
+    if args.raw:
+        if not args.argv:
+            raise BrokerError("--raw needs a command after --", EX_DATAERR)
+        body["argv"] = args.argv
+    else:
+        if not args.action or args.argv:
+            raise BrokerError("give --action NAME (with -p key=value), or --raw -- COMMAND...", EX_DATAERR)
+        params = {}
+        for item in args.param:
+            key, sep, value = item.partition("=")
+            if not sep:
+                raise BrokerError(f"-p expects key=value, got {item!r}", EX_DATAERR)
+            params[key] = value
+        body["action"] = args.action
+        body["params"] = params
+    view = call(args.url, args.token, "POST", "/v1/requests", body)
+    say(f"request {view['id']} sent: {view['command']}")
+    say(f"runs as {view['run_as'] or 'broker user'}; fingerprint {view['fingerprint']}")
+    if args.detach:
+        print(view["id"])
+        return 0
+    say("waiting for approval in Discord...")
+    return finish(wait_for(args.url, args.token, view, args.max_wait))
+
+
+def cmd_status(args) -> int:
+    view = call(args.url, args.token, "GET", f"/v1/requests/{args.id}")
+    if args.wait:
+        view = wait_for(args.url, args.token, view, args.max_wait)
+    if args.json:
+        print(json.dumps(view, indent=2))
+        return 0
+    if view["status"] not in TERMINAL:
+        say(f"request {view['id']} is {view['status']}")
+        return 0
+    return finish(view)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="request-elevated", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--url", default=os.environ.get("APPROVAL_BROKER_URL", ""))
+    parser.add_argument("--token", default=os.environ.get("APPROVAL_BROKER_TOKEN", ""))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list", help="show the available actions").set_defaults(func=cmd_list)
+    p = sub.add_parser("run", help="request a command and wait for the result")
+    p.add_argument("--action")
+    p.add_argument("-p", "--param", action="append", default=[], metavar="KEY=VALUE")
+    p.add_argument("--raw", action="store_true", help="free-form command given after --")
+    p.add_argument("--reason", required=True, help="why this is needed; shown to the approver")
+    p.add_argument("--detach", action="store_true", help="print the request ID and return immediately")
+    p.add_argument("--max-wait", type=float, default=None, help="stop waiting after this many seconds")
+    p.add_argument("argv", nargs="*")
+    p.set_defaults(func=cmd_run)
+    p = sub.add_parser("status", help="show (or wait for) a request")
+    p.add_argument("id")
+    p.add_argument("--wait", action="store_true")
+    p.add_argument("--max-wait", type=float, default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+    args = parser.parse_args()
+    if not args.url:
+        say("set APPROVAL_BROKER_URL or pass --url")
+        return EX_DATAERR
+    try:
+        return args.func(args)
+    except BrokerError as e:
+        say(str(e))
+        return e.code
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

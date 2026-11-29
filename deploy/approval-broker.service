@@ -1,0 +1,26 @@
+[Unit]
+Description=Approval broker: human-approved privileged commands
+After=network-online.target
+Wants=network-online.target
+# Not started until setup-secrets.sh has written the secrets.
+ConditionPathExists=/etc/approval-broker/secrets.toml
+
+[Service]
+Type=simple
+User=approval-broker
+Group=approval-broker
+ExecStart=/opt/approval-broker/venv/bin/approval-broker serve --config /etc/approval-broker/config.toml
+StateDirectory=approval-broker
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+# Hardening note: approved commands are children of this service, so options
+# like ProtectSystem=, ProtectHome=, PrivateTmp= and NoNewPrivileges= would
+# apply to them too (and NoNewPrivileges breaks sudo). Add them only if your
+# actions don't need what they block. ProtectHome=read-only is usually safe.
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,89 @@
+# Deploying
+
+This guide installs the broker on a dedicated Debian 13 host (VM or container)
+and connects a Claude Code agent host to it.
+
+**Who does what.** The approver runs every step here. Agents should not run
+any of them: each one either sets up the thing that limits the agent or
+changes the agent's own limits.
+
+**Run scripts from a reviewed release.** Download the scripts at a release tag
+or commit you reviewed. Never use a working copy the agent can write.
+
+```sh
+REF=v0.1.0
+curl -fsSL "<repo-url>/archive/refs/tags/$REF.tar.gz" | tar xz -C /root
+cd "/root/approval-broker-${REF#v}"
+```
+
+## 1. Discord bot
+1. In the [Discord developer portal](https://discord.com/developers/applications),
+   create an application, then go to **Bot** and **Reset Token**. Keep the token for step 4. No
+   privileged intents are needed.
+2. Under **OAuth2 → URL Generator**, choose scope `bot` with the permissions View Channels,
+   Send Messages, Embed Links and Read Message History. Open the URL and add the bot to your server.
+3. Create a private channel that only you and the bot can see.
+4. Turn on Developer Mode in Discord settings. Right-click the channel → Copy Channel ID, and
+   right-click yourself → Copy User ID.
+
+## 2. Broker host and network
+- Use Debian 13 or newer (the pinned dependencies need Python 3.13+), with no other services on it.
+- **Inbound:** allow TCP 8787 (or your `listen_port`) from the agent host only, and nothing
+  else. If you can, enforce this outside the host too (hypervisor or network firewall).
+- **Outbound:** DNS and HTTPS. During install it also needs HTTPS to GitHub, PyPI and the
+  Debian mirrors. The first `apt-get update` uses the image's sources, which are often HTTP;
+  `install.sh` switches apt to HTTPS, so HTTP can be closed afterwards.
+- Give it a DNS name the agent host can resolve. Claude Code's sandbox can bypass its proxy
+  for private address ranges, so the client should use a hostname.
+
+## 3. Install
+Write your `config.toml` from `deploy/config.example.toml`. Set
+`discord_file = "/etc/approval-broker/discord.toml"` and keep only your actions. Then, as root
+on the broker host:
+
+```sh
+deploy/install.sh <repo-url> v0.1.0 --config /root/config.toml [--sudoers /root/sudoers]
+```
+
+It does the following:
+- installs packages and removes the SSH server
+- switches apt to HTTPS
+- creates the `approval-broker` user
+- installs the code at that ref with pinned dependencies into `/opt/approval-broker`
+- installs the config and the systemd unit
+
+The service won't start until the secrets exist.
+
+## 4. Secrets (approver only, at the broker's console)
+```sh
+/opt/approval-broker/deploy/setup-secrets.sh
+```
+It asks for the channel ID, your user ID and the bot token (the token isn't echoed). It shows a
+TOTP QR code to scan and checks one code before writing anything. Then it starts the service.
+The log should say `connected to Discord`. Run `clear` afterwards.
+
+## 5. Agent host (root)
+From a copy of the release that the agent's user can't write:
+
+```sh
+deploy/agent-host/install-client.sh --url http://<broker-hostname>:8787 --agent-user <user>
+```
+
+It installs `/usr/local/bin/request-elevated`. It also adds the broker's hostname to the
+sandbox allowlist, sets `APPROVAL_BROKER_URL` and appends the usage rules to the managed
+`CLAUDE.md`, backing up each file first. Then start a new Claude Code session.
+
+## 6. End-to-end test
+Have the agent run each of these. You approve, deny or ignore in Discord:
+
+1. `request-elevated list`. This checks the network path from the agent's sandbox.
+2. `request-elevated run --action selftest --reason "end-to-end test"`. Approve it with a code.
+   It should print the broker's hostname.
+3. Another selftest. Enter a wrong code first (it should be refused and stay pending), then
+   deny it (exit 77).
+4. One you ignore. It should expire (exit 78).
+
+## Upgrading
+Merge a change, release it, download that release, and run
+`deploy/install.sh <repo-url> <new-ref>` from it. The existing config is kept unless you pass
+`--config`. If the new version doesn't install, the previous one is restored.

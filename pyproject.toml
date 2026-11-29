@@ -1,0 +1,16 @@
+[project]
+name = "approval-broker"
+version = "0.1.0"
+description = "Run privileged commands for an AI agent only after a human approves each one in Discord with a TOTP code"
+requires-python = ">=3.11"
+dependencies = ["discord.py>=2.4,<3"]
+
+[project.scripts]
+approval-broker = "approval_broker.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["approval_broker"]

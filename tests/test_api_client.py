@@ -1,0 +1,118 @@
+"""End to end: HTTP API plus the real request-elevated client."""
+
+import asyncio
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+
+from aiohttp import web
+
+from approval_broker.api import create_app
+from approval_broker.audit import AuditLog
+from approval_broker.broker import Broker, Status
+from approval_broker.totp import TotpGuard, totp
+
+from .helpers import SECRET, make_config
+from .test_broker import APPROVER, FakeNotifier
+from .test_totp import KEY
+
+CLIENT = str(Path(__file__).resolve().parent.parent / "client" / "request-elevated")
+TOKEN = "test-token"
+
+
+class ApiClientTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        cfg, tmp = make_config()
+        self.notifier = FakeNotifier()
+        self.broker = Broker(cfg, TotpGuard(SECRET, None), self.notifier, AuditLog(tmp / "audit.jsonl"))
+        self.runner = web.AppRunner(create_app(self.broker, TOKEN))
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}"
+        self.env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+        self.env.update(APPROVAL_BROKER_URL=self.url, APPROVAL_BROKER_TOKEN=TOKEN, NO_PROXY="*")
+
+    async def asyncTearDown(self):
+        await self.broker.drain()
+        await self.runner.cleanup()
+
+    async def client(self, *args, token=None):
+        env = dict(self.env)
+        if token is not None:
+            env["APPROVAL_BROKER_TOKEN"] = token
+        return await asyncio.create_subprocess_exec(
+            sys.executable, CLIENT, *args, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+
+    async def wait_for_posted(self, n=1):
+        for _ in range(200):
+            if len(self.notifier.posted) >= n:
+                return self.notifier.posted[n - 1]
+            await asyncio.sleep(0.05)
+        self.fail("request never arrived")
+
+    async def test_list(self):
+        proc = await self.client("list")
+        out, err = await proc.communicate()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn(b"echo: Echo a word", out)
+
+    async def test_bad_token(self):
+        proc = await self.client("list", token="wrong")
+        _, err = await proc.communicate()
+        self.assertEqual(proc.returncode, 69)
+        self.assertIn(b"401", err)
+
+    async def test_approved_action_returns_output_and_exit_code(self):
+        proc = await self.client("run", "--action", "echo", "-p", "word=world", "--reason", "test")
+        rid = await self.wait_for_posted()
+        self.broker.approve(rid, APPROVER, totp(KEY, __import__("time").time()))
+        out, err = await asyncio.wait_for(proc.communicate(), 20)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, b"hello world\n")
+
+    async def test_raw_nonzero_exit_propagates(self):
+        proc = await self.client("run", "--raw", "--reason", "test", "--", "sh", "-c", "echo oops >&2; exit 3")
+        rid = await self.wait_for_posted()
+        self.broker.approve(rid, APPROVER, totp(KEY, __import__("time").time()))
+        out, err = await asyncio.wait_for(proc.communicate(), 20)
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn(b"oops", err)
+
+    async def test_denied(self):
+        proc = await self.client("run", "--action", "echo", "-p", "word=x", "--reason", "test")
+        rid = await self.wait_for_posted()
+        self.broker.deny(rid, APPROVER)
+        _, err = await asyncio.wait_for(proc.communicate(), 20)
+        self.assertEqual(proc.returncode, 77)
+        self.assertIn(b"denied", err)
+
+    async def test_rejected(self):
+        proc = await self.client("run", "--action", "echo", "-p", "word=BAD", "--reason", "test")
+        _, err = await proc.communicate()
+        self.assertEqual(proc.returncode, 65)
+        self.assertIn(b"does not match", err)
+        self.assertEqual(self.notifier.posted, [])
+
+    async def test_detach_then_status(self):
+        proc = await self.client("run", "--detach", "--action", "echo", "-p", "word=x", "--reason", "test")
+        out, err = await proc.communicate()
+        self.assertEqual(proc.returncode, 0, err)
+        rid = out.decode().strip()
+        self.assertEqual(self.broker.requests[rid].status, Status.PENDING)
+        proc = await self.client("status", rid, "--json")
+        out, _ = await proc.communicate()
+        self.assertEqual(json.loads(out)["status"], "pending")
+        self.broker.deny(rid, APPROVER)
+        proc = await self.client("status", rid, "--wait")
+        await proc.communicate()
+        self.assertEqual(proc.returncode, 77)
+
+
+if __name__ == "__main__":
+    unittest.main()

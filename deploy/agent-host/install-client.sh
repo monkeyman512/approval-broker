@@ -1,0 +1,81 @@
+#!/bin/bash
+# Set up a Claude Code host to use the broker. Run as root on the agent host,
+# from a copy of the repo that the agent's user cannot write (e.g. under /root):
+#
+#   install-client.sh --url http://<broker-hostname>:8787 --agent-user <user>
+#
+# It installs the client, then edits Claude Code's managed settings:
+#   - sandbox.network.allowedDomains += <broker-hostname>
+#   - env.APPROVAL_BROKER_URL = <url>
+# and appends the usage rules to the managed CLAUDE.md. Each file is backed up
+# first. If configuration management owns these files, make the change there too.
+#
+# The Bash sandbox can bypass its proxy for private address ranges, so give the
+# broker a hostname rather than an IP address.
+set -euo pipefail
+
+usage() { sed -n '2,14p' "$0" >&2; exit 2; }
+URL=""; AGENT_USER=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --url) URL="${2:?}"; shift 2 ;;
+        --agent-user) AGENT_USER="${2:?}"; shift 2 ;;
+        *) usage ;;
+    esac
+done
+[ -n "$URL" ] && [ -n "$AGENT_USER" ] || usage
+HOST="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$URL")"
+[ -n "$HOST" ] || { echo "cannot parse a hostname from $URL" >&2; exit 1; }
+
+HERE="$(cd "$(dirname "$0")/../.." && pwd)"
+SETTINGS=/etc/claude-code/managed-settings.json
+CLAUDE_MD=/etc/claude-code/CLAUDE.md
+MARK="<!-- approval-broker -->"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+
+[ "$(id -u)" -eq 0 ] || { echo "run as root on the agent host" >&2; exit 1; }
+id "$AGENT_USER" >/dev/null 2>&1 || { echo "no such user: $AGENT_USER" >&2; exit 1; }
+if [ "$(stat -c %U "$HERE")" = "$AGENT_USER" ] || runuser -u "$AGENT_USER" -- test -w "$HERE/deploy"; then
+    echo "refusing: $HERE is writable by $AGENT_USER; use a copy the agent can't change" >&2
+    exit 1
+fi
+[ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
+[ -f "$CLAUDE_MD" ] || touch "$CLAUDE_MD"
+
+echo "== Client"
+install -m 0755 -o root -g root "$HERE/client/request-elevated" /usr/local/bin/request-elevated
+
+echo "== Managed settings ($SETTINGS, backup .$STAMP)"
+cp -p "$SETTINGS" "$SETTINGS.$STAMP"
+python3 - "$SETTINGS" "$HOST" "$URL" <<'EOF'
+import json, os, sys
+path, host, url = sys.argv[1:]
+with open(path) as f:
+    data = json.load(f)
+domains = data.setdefault("sandbox", {}).setdefault("network", {}).setdefault("allowedDomains", [])
+if host not in domains:
+    domains.append(host)
+data.setdefault("env", {})["APPROVAL_BROKER_URL"] = url
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+st = os.stat(path)
+os.chmod(tmp, st.st_mode & 0o777)
+os.chown(tmp, st.st_uid, st.st_gid)
+os.replace(tmp, path)
+print("   allowedDomains:", domains)
+print("   APPROVAL_BROKER_URL:", url)
+EOF
+
+echo "== Managed CLAUDE.md"
+if grep -qF "$MARK" "$CLAUDE_MD"; then
+    echo "   usage section already present"
+else
+    cp -p "$CLAUDE_MD" "$CLAUDE_MD.$STAMP"
+    { echo; echo "$MARK"; sed -n '/^## Privileged actions/,$p' "$HERE/docs/claude-usage.md"; } >> "$CLAUDE_MD"
+    echo "   appended the 'Privileged actions' section"
+fi
+
+echo
+echo "Done. Start a new Claude Code session so it picks up the new settings."

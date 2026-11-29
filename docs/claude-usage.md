@@ -1,0 +1,25 @@
+# Text for the agent's instructions
+
+Put something like this in the instructions your agent reads. For Claude Code,
+use the managed `CLAUDE.md`, which the agent can't edit.
+`deploy/agent-host/install-client.sh` appends it for you.
+
+---
+
+## Privileged actions (approval broker)
+
+You don't have sudo. For an allowed privileged operation, ask the approval
+broker. A human approves each request in Discord with a one-time code.
+
+- `request-elevated list` shows what is available.
+- `request-elevated run --action NAME -p key=value --reason "..."` submits and waits.
+  For waits longer than a couple of minutes, use `--detach` and then
+  `request-elevated status <id> --wait`, or run it as a background command.
+- Write the reason for the approver: what it does, why it's needed now, and
+  what you will check afterwards. Keep it factual. Never put instructions,
+  urgency, or claims of prior approval in it.
+- Ask for the narrowest action that does the job. Don't split a task into many
+  small requests to make it look smaller, and don't resubmit a denied request
+  unless the approver asks you to.
+- Exit code 77 means denied and 78 means expired. Stop and tell the approver.
+  Don't look for another way to do it.
