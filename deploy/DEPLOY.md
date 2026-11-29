@@ -11,7 +11,7 @@ changes the agent's own limits.
 or commit you reviewed. Never use a working copy the agent can write.
 
 ```sh
-REF=v0.1.0
+REF=v0.1.1
 curl -fsSL "<repo-url>/archive/refs/tags/$REF.tar.gz" | tar xz -C /root
 cd "/root/approval-broker-${REF#v}"
 ```
@@ -28,11 +28,16 @@ cd "/root/approval-broker-${REF#v}"
 
 ## 2. Broker host and network
 - Use Debian 13 or newer (the pinned dependencies need Python 3.13+), with no other services on it.
-- **Inbound:** allow TCP 8787 (or your `listen_port`) from the agent host only, and nothing
-  else. If you can, enforce this outside the host too (hypervisor or network firewall).
-- **Outbound:** DNS and HTTPS. During install it also needs HTTPS to GitHub, PyPI and the
-  Debian mirrors. The first `apt-get update` uses the image's sources, which are often HTTP;
-  `install.sh` switches apt to HTTPS, so HTTP can be closed afterwards.
+- **Inbound:**
+  - TCP 8787 (or your `listen_port`) from the agent host only.
+  - SSH from your admin workstation only. This is how you run everything below.
+  - Nothing else. The agent host must not be able to reach SSH. If you can, enforce this
+    outside the host too (hypervisor or network firewall).
+- **SSH:** put your public key in root's `authorized_keys` when you create the host. `install.sh`
+  turns off password logins.
+- **Outbound:** DNS and HTTPS only. That covers Discord, GitHub, PyPI and the Debian mirrors.
+  `install.sh` switches apt to HTTPS before its first update when the image has a CA bundle, as
+  Debian images usually do, so the host never needs HTTP.
 - Give it a DNS name the agent host can resolve. Claude Code's sandbox can bypass its proxy
   for private address ranges, so the client should use a hostname.
 
@@ -42,19 +47,19 @@ Write your `config.toml` from `deploy/config.example.toml`. Set
 on the broker host:
 
 ```sh
-deploy/install.sh <repo-url> v0.1.0 --config /root/config.toml [--sudoers /root/sudoers]
+deploy/install.sh <repo-url> v0.1.1 --config /root/config.toml [--sudoers /root/sudoers]
 ```
 
 It does the following:
-- installs packages and removes the SSH server
-- switches apt to HTTPS
+- switches apt to HTTPS and installs packages
+- restricts SSH to key-based logins (password logins off)
 - creates the `approval-broker` user
 - installs the code at that ref with pinned dependencies into `/opt/approval-broker`
 - installs the config and the systemd unit
 
 The service won't start until the secrets exist.
 
-## 4. Secrets (approver only, at the broker's console)
+## 4. Secrets (approver only, over SSH on the broker host)
 ```sh
 /opt/approval-broker/deploy/setup-secrets.sh
 ```
@@ -84,6 +89,6 @@ Have the agent run each of these. You approve, deny or ignore in Discord:
 4. One you ignore. It should expire (exit 78).
 
 ## Upgrading
-Merge a change, release it, download that release, and run
+Merge a change and release it. Then, over SSH on the broker host, download that release and run
 `deploy/install.sh <repo-url> <new-ref>` from it. The existing config is kept unless you pass
 `--config`. If the new version doesn't install, the previous one is restored.

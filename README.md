@@ -90,8 +90,8 @@ Discord bot, broker host, secrets, the agent host, and an end-to-end test.
 
 What the broker host needs from the network:
 
-- **Inbound:** TCP 8787 (or your `listen_port`) from the agent host only.
-  Nothing else needs to be open.
+- **Inbound:** TCP 8787 (or your `listen_port`) from the agent host only, and
+  SSH (keys only) from your admin workstation. Nothing else needs to be open.
 - **Outbound:** HTTPS (443) to Discord, plus DNS. During install it also needs
   HTTPS to GitHub, PyPI and your OS package mirrors.
 

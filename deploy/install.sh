@@ -38,22 +38,47 @@ fi
 [ -z "$SUDOERS" ] || [ -f "$SUDOERS" ] || { echo "no such file: $SUDOERS" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
 
+echo "== apt over HTTPS"
+# Switch before the first update when a CA bundle is present (Debian images
+# usually ship one), so the host never needs HTTP egress. Otherwise the first
+# update uses the image's HTTP sources and installs ca-certificates first.
+to_https() {
+    local f
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+        [ -f "$f" ] || continue
+        sed -i -E \
+            -e 's#http://security\.debian\.org(/debian-security)?#https://deb.debian.org/debian-security#g' \
+            -e 's#http://deb\.debian\.org#https://deb.debian.org#g' "$f"
+    done
+}
+if [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+    to_https
+    apt-get update -q
+else
+    apt-get update -q
+    apt-get -y -q install --no-install-recommends ca-certificates
+    to_https
+    apt-get update -q
+fi
+
 echo "== Packages"
-apt-get update -q
 apt-get -y -q full-upgrade
 apt-get -y -q install --no-install-recommends \
     ca-certificates git python3 python3-venv qrencode sudo unattended-upgrades
-# No SSH server: administer the broker from its console.
-if dpkg -s openssh-server >/dev/null 2>&1; then
-    apt-get -y -q purge openssh-server
-fi
 apt-get -y -q autoremove --purge
 
-echo "== apt over HTTPS (so the host needs no HTTP egress after this)"
-for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-    [ -f "$f" ] && sed -i -E 's#http://(deb|security)\.debian\.org#https://\1.debian.org#g' "$f"
-done
-apt-get update -q
+if [ -x /usr/sbin/sshd ]; then
+    echo "== SSH: keys only"
+    install -m 0644 /dev/stdin /etc/ssh/sshd_config.d/10-approval-broker.conf <<'CONF'
+# Written by approval-broker install.sh. Administer the broker with SSH keys only.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+X11Forwarding no
+CONF
+    sshd -t
+    systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
+fi
 
 python3 - <<'EOF'
 import sys
