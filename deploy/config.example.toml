@@ -1,0 +1,80 @@
+# /etc/approval-broker/config.toml  (owner root or approval-broker, mode 0644 or stricter)
+#
+# This file decides what can run, so the requester (Claude) must never be able
+# to write it. The broker refuses to start if it, or any directory above it,
+# is writable by group/others or owned by another user.
+
+state_dir = "/var/lib/approval-broker"        # TOTP replay/lockout state
+audit_log = "/var/lib/approval-broker/audit.jsonl"
+secrets_file = "/etc/approval-broker/secrets.toml"
+
+[server]
+# Listen where the agent host can reach it; firewall it so only the agent host can.
+listen_host = "0.0.0.0"
+listen_port = 8787
+
+[discord]
+channel_id = 123456789012345678   # private channel the bot posts in (Developer Mode > Copy Channel ID)
+approver_user_ids = [123456789012345678]   # your Discord user ID; only these users can approve or deny
+# Or keep the IDs out of this file (e.g. if the config is in a public repo):
+# discord_file = "/etc/approval-broker/discord.toml"   # holds channel_id and approver_user_ids
+
+[policy]
+request_ttl_seconds = 600      # undecided requests expire (default deny)
+max_pending = 3
+max_requests_per_hour = 20
+totp_max_failures = 5          # then lock approvals out...
+totp_lockout_seconds = 900     # ...for this long
+output_limit_bytes = 16000     # per stream, returned to the requester
+max_reason_chars = 1000
+max_command_chars = 1500
+# Every location the requester can write. Commands that reference these are
+# refused, because the file could change after you approve. On a dedicated
+# broker host this mostly guards against mistakes; on the agent's own host it matters.
+untrusted_paths = ["/home", "/tmp", "/var/tmp", "/dev/shm", "/run/user"]
+
+[defaults]
+run_as = ""                    # "" = the broker's own user; otherwise run via `sudo -n -u <user>`
+
+# Free-form commands ("run exactly this argv"). Off by default: prefer actions.
+[raw]
+enabled = false
+run_as = "root"
+cwd = "/"
+timeout_seconds = 120
+allowed_executables = []       # e.g. ["/usr/bin/systemctl", "/usr/bin/apt-get"]; empty = any
+
+# ---- Actions -------------------------------------------------------------
+# argv is run directly (no shell). "{name}" placeholders are filled from
+# request params, and every param must fully match its regex.
+
+# Harmless end-to-end test of request -> Discord -> TOTP -> run -> result.
+# Runs as the unprivileged broker user and prints the broker host's name.
+[actions.selftest]
+description = "Test the approval flow: prints the broker host's name"
+argv = ["uname", "-n"]
+timeout_seconds = 10
+
+[actions.restart-service]
+description = "Restart an allowed systemd service on this host"
+argv = ["systemctl", "restart", "{service}"]
+run_as = "root"
+timeout_seconds = 60
+[actions.restart-service.params.service]
+pattern = "^(nginx|postgresql)\\.service$"
+description = "service unit name"
+
+[actions.apt-upgrade]
+description = "Install pending package updates on this host"
+argv = ["apt-get", "-y", "upgrade"]
+run_as = "root"
+timeout_seconds = 900
+
+# Example of the broker holding a credential Claude never sees: an SSH key
+# owned by the broker user, restricted on the target with a forced command.
+# [actions.redeploy-app]
+# description = "Restart an application on another server"
+# argv = ["ssh", "-i", "/etc/approval-broker/keys/deploy", "deploy@<target-host>", "restart-app", "{app}"]
+# timeout_seconds = 300
+# [actions.redeploy-app.params.app]
+# pattern = "^[a-z0-9_-]{1,40}$"

@@ -1,0 +1,11 @@
+# /etc/sudoers.d/approval-broker  (edit with: visudo -f /etc/sudoers.d/approval-broker)
+#
+# Only needed when actions use run_as. Grant the broker user exactly the
+# commands your actions run, with the same absolute paths and arguments.
+# Never grant the requester's user (claude) anything here.
+
+Defaults:approval-broker !requiretty, env_reset
+
+approval-broker ALL=(root) NOPASSWD: /usr/bin/systemctl restart nginx.service, \
+                                     /usr/bin/systemctl restart postgresql.service, \
+                                     /usr/bin/apt-get -y upgrade
