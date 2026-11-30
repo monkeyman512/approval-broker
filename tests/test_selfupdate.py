@@ -455,6 +455,35 @@ class EnvRunTests(unittest.TestCase):
         self.assertIn('test_hang.py", line 4', msg)  # faulthandler's stack points at the line
         self.assertNotIn("Binary file", msg)
 
+    def make_release(self, app_test="", config_test=""):
+        import sys
+        rel = self.tmp / "rel"
+        (rel / "venv/bin").mkdir(parents=True)
+        (rel / "venv/bin/approval-broker").write_text("#!/bin/sh\nexit 0\n")
+        (rel / "venv/bin/approval-broker").chmod(0o755)
+        (rel / "venv/bin/python").symlink_to(sys.executable)
+        for where, body in (("app", app_test), ("config", config_test)):
+            (rel / where).mkdir(parents=True)
+            if body:
+                (rel / where / "tests").mkdir()
+                (rel / where / "tests/__init__.py").write_text("")
+                (rel / where / "tests/test_x.py").write_text(body)
+        return rel
+
+    def test_config_repo_tests_run_too(self):
+        ok = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n"
+        bad = "import unittest\nclass C(unittest.TestCase):\n    def test_helper(self):\n        self.fail('no')\n"
+        notes = self.env.preflight(self.make_release(app_test=ok, config_test=ok), su.Settings(public_repo="x"))
+        self.assertEqual(notes, ["config check passed", "unit tests passed", "config repo tests passed"])
+        shutil.rmtree(self.tmp / "rel")
+        with self.assertRaises(su.StepError) as cm:
+            self.env.preflight(self.make_release(app_test=ok, config_test=bad), su.Settings(public_repo="x"))
+        self.assertIn("config repo tests failed (exit 1); FAIL: test_helper (tests.test_x.C.test_helper)", str(cm.exception))
+        shutil.rmtree(self.tmp / "rel")
+        # No tests/ in the config repo: nothing extra runs.
+        notes = self.env.preflight(self.make_release(app_test=ok), su.Settings(public_repo="x"))
+        self.assertEqual(notes, ["config check passed", "unit tests passed"])
+
     def test_failing_release_test_is_named(self):
         import sys
         rel = self.tmp / "rel"
