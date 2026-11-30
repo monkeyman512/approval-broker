@@ -11,9 +11,12 @@ Examples:
   request-elevated run --raw --reason "check disk health" -- smartctl -a /dev/sda
   request-elevated run --detach ...        # print the request ID and return
   request-elevated status <id> --wait      # wait for a detached request
+  request-elevated update-status <update-id> --wait   # follow a self-update to the end
 
 Exit codes: the command's own exit code when it ran; 77 denied; 78 expired;
 65 request rejected; 69 broker unavailable or error; 70 command failed to start or timed out.
+update-status: 0 succeeded (or still running without --wait); 65 rejected; 70 failed or rolled
+back; 71 the rollback failed too (the broker may be down).
 """
 
 from __future__ import annotations
@@ -28,6 +31,9 @@ import urllib.request
 
 EX_DATAERR, EX_UNAVAILABLE, EX_SOFTWARE, EX_DENIED, EX_EXPIRED = 65, 69, 70, 77, 78
 TERMINAL = {"succeeded", "failed", "denied", "expired", "error"}
+UPDATE_TERMINAL = {"succeeded", "failed", "rolled_back", "rollback_failed", "rejected"}
+UPDATE_EXIT = {"succeeded": 0, "rejected": 65, "failed": 70, "rolled_back": 70, "rollback_failed": 71}
+RESTART_GRACE_SECONDS = 600  # an update restarts the broker; keep retrying this long
 
 
 class BrokerError(Exception):
@@ -158,6 +164,43 @@ def cmd_status(args) -> int:
     return finish(view)
 
 
+def cmd_update_status(args) -> int:
+    update_id = args.id or "latest"
+    started = time.monotonic()
+    unreachable_since = None
+    shown = None
+    while True:
+        try:
+            long_poll = args.wait and shown not in (None, "unreachable")  # show the current state first
+            view = call(args.url, args.token, "GET", f"/v1/updates/{update_id}" + ("?wait=50" if long_poll else ""))
+            unreachable_since = None
+        except BrokerError as e:
+            if not args.wait or e.code != EX_UNAVAILABLE:
+                raise
+            unreachable_since = unreachable_since or time.monotonic()
+            if time.monotonic() - unreachable_since > RESTART_GRACE_SECONDS:
+                raise BrokerError(f"broker unreachable for {RESTART_GRACE_SECONDS}s during the update: {e}", EX_UNAVAILABLE) from None
+            if shown != "unreachable":
+                say("broker not reachable (it restarts during an update); retrying")
+                shown = "unreachable"
+            time.sleep(5)
+            continue
+        update_id = view.get("id", update_id)  # follow 'latest' once it resolves
+        if (view["status"], view.get("phase")) != shown:
+            shown = (view["status"], view.get("phase"))
+            say(f"update {update_id}: {view['status']} ({view.get('phase')})")
+        if not args.wait or view["status"] in UPDATE_TERMINAL:
+            break
+        if args.max_wait is not None and time.monotonic() - started >= args.max_wait:
+            say(f"stopped waiting; check later with: request-elevated update-status {update_id} --wait")
+            return 0
+    if args.json:
+        print(json.dumps(view, indent=2))
+    else:
+        print(view.get("summary") or f"{update_id}: {view['status']}")
+    return UPDATE_EXIT.get(view["status"], 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="request-elevated", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", default=os.environ.get("APPROVAL_BROKER_URL", ""))
@@ -179,6 +222,12 @@ def main() -> int:
     p.add_argument("--max-wait", type=float, default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
+    p = sub.add_parser("update-status", help="show (or wait for) a self-update of the broker")
+    p.add_argument("id", nargs="?", help="update ID printed by the self-update action (default: latest)")
+    p.add_argument("--wait", action="store_true", help="wait until it finishes, through the broker's restart")
+    p.add_argument("--max-wait", type=float, default=None)
+    p.add_argument("--json", action="store_true", help="full result, including the step log")
+    p.set_defaults(func=cmd_update_status)
     args = parser.parse_args()
     if not args.url:
         say("set APPROVAL_BROKER_URL or pass --url")

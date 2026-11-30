@@ -95,6 +95,14 @@ What the broker host needs from the network:
 - **Outbound:** HTTPS (443) to Discord, plus DNS. During install it also needs
   HTTPS to GitHub, PyPI and your OS package mirrors.
 
+## Self-update
+
+The agent can also ask the broker to update itself (`self-update` action). The approver approves
+it like any other request. Each release gets its own directory next to the running one, and the
+switch is a symlink change. The broker is health-checked after the switch and switched back
+automatically if it isn't healthy. The outcome, and what changed, goes to Discord and to the
+agent. See [`docs/self-update.md`](docs/self-update.md).
+
 ## Using it (agent side)
 
 ```sh
@@ -104,6 +112,7 @@ request-elevated run --action restart-service -p service=nginx.service \
 request-elevated run --raw --reason "read SMART data" -- smartctl -a /dev/sda
 request-elevated run --detach --action apt-upgrade --reason "..."   # prints ID
 request-elevated status <id> --wait
+request-elevated update-status <update-id> --wait  # follow a self-update through the restart
 ```
 
 `run` waits for your decision, prints the command's stdout and stderr, and exits
@@ -119,6 +128,7 @@ See `docs/claude-usage.md` for text to put in the agent's instructions.
 | GET | `/v1/actions` | actions and policy summary |
 | POST | `/v1/requests` | `{"action": "...", "params": {...}, "reason": "..."}` or `{"argv": [...], "reason": "..."}` |
 | GET | `/v1/requests/{id}?wait=N` | long-poll up to 55s for a status change |
+| GET | `/v1/updates/{id or latest}?wait=N` | self-update results (read-only) |
 
 An optional bearer token (`api_token`) limits who can *submit* requests. Nothing
 in the API can approve anything.

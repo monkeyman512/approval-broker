@@ -23,3 +23,9 @@ broker. A human approves each request in Discord with a one-time code.
   unless the approver asks you to.
 - Exit code 77 means denied and 78 means expired. Stop and tell the approver.
   Don't look for another way to do it.
+- To update the broker itself, use the `self-update` action with the release tag and the full
+  SHA of the merge commit on the config repo's main branch. Only after the approver has merged the
+  PR (and tagged the release, if code changed). Put the PR numbers and what changes in the reason.
+  It returns an update ID. Follow it with `request-elevated update-status <id> --wait`, and report
+  the outcome. Exit code 70 means it failed or was rolled back; 71 means the rollback failed too,
+  so tell the approver at once.

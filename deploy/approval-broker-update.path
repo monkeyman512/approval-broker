@@ -1,0 +1,10 @@
+[Unit]
+Description=Approval broker: watch for a queued self-update
+
+[Path]
+# Written by the broker user through the approved self-update action.
+PathExists=/var/lib/approval-broker/update-request.json
+Unit=approval-broker-update.service
+
+[Install]
+WantedBy=multi-user.target

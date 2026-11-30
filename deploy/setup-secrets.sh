@@ -11,11 +11,15 @@ set -euo pipefail
 
 APP=/opt/approval-broker
 ETC=/etc/approval-broker
-PY="$APP/venv/bin/python"
 USER_NAME=approval-broker
+if [ -e "$APP/current" ]; then   # v0.2+ versioned layout
+    PY="$APP/current/venv/bin/python"; CONFIG="$APP/current/config/config.toml"
+else                             # v0.1
+    PY="$APP/venv/bin/python"; CONFIG="$ETC/config.toml"
+fi
 [ "$(id -u)" -eq 0 ] || { echo "run as root on the broker host" >&2; exit 1; }
 [ -x "$PY" ] || { echo "run install.sh first" >&2; exit 1; }
-if ! grep -qE '^discord_file *= *"/etc/approval-broker/discord.toml"' "$ETC/config.toml"; then
+if ! grep -qE '^discord_file *= *"/etc/approval-broker/discord.toml"' "$CONFIG"; then
     echo "config.toml must set: discord_file = \"/etc/approval-broker/discord.toml\"" >&2
     exit 1
 fi

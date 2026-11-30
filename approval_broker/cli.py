@@ -15,7 +15,12 @@ from pathlib import Path
 
 from .config import Config, ConfigError, load_config, load_secrets
 
-DEFAULT_CONFIG = "/etc/approval-broker/config.toml"
+CURRENT = "/opt/approval-broker/current"
+# Versioned layout (v0.2+) first, then the v0.1 single-file location.
+DEFAULT_CONFIG = next(
+    (p for p in (f"{CURRENT}/config/config.toml", "/etc/approval-broker/config.toml") if os.path.exists(p)),
+    "/etc/approval-broker/config.toml",
+)
 log = logging.getLogger("approval_broker")
 
 
@@ -126,12 +131,26 @@ def cmd_check_config(args) -> int:
     print(f"untrusted paths: {', '.join(cfg.policy.untrusted_paths)}")
     print(f"free-form commands: {'ENABLED' if cfg.raw.enabled else 'disabled'}")
     from .commands import RequestError, _resolve_executable
+    from .selfupdate import Settings, StepError, load_toml
 
     problems = 0
+    data = load_toml(Path(args.config))
+    if "update" in data:
+        try:
+            s = Settings.from_config(data)
+            merged = f", PR must be merged by {s.require_merged_by}" if s.require_merged_by else ""
+            print(f"self-update: config repo {s.config_repo or '(not set)'} @ {s.config_branch}{merged}")
+        except StepError as e:
+            print(f"self-update: {e}", file=sys.stderr)
+            problems += 1
     for a in cfg.actions.values():
         params = ", ".join(f"{p.name}~/{p.pattern.pattern}/" for p in a.params.values()) or "none"
+        exe_name = a.argv[0]
+        # Preflight runs before the switch: resolve paths under current/ against the new release.
+        if args.current_release and exe_name.startswith(CURRENT + "/"):
+            exe_name = args.current_release.rstrip("/") + exe_name[len(CURRENT):]
         try:
-            exe = _resolve_executable(a.argv[0], cfg.policy.untrusted_paths)
+            exe = _resolve_executable(exe_name, cfg.policy.untrusted_paths)
         except RequestError as e:
             exe, problems = f"<{e}>", problems + 1
         print(f"  {a.name}: {' '.join((exe, *a.argv[1:]))}  [run_as={a.run_as or 'broker user'}, params: {params}]")
@@ -156,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_test_totp)
     p = sub.add_parser("check-config", help="validate the config and list actions")
     p.add_argument("--config", default=DEFAULT_CONFIG)
+    p.add_argument("--current-release", help=f"resolve executables under {CURRENT}/ in this release directory instead")
     p.set_defaults(func=cmd_check_config)
     args = parser.parse_args(argv)
     try:

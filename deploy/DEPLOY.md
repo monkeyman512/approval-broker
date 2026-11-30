@@ -11,7 +11,7 @@ changes the agent's own limits.
 or commit you reviewed. Never use a working copy the agent can write.
 
 ```sh
-REF=v0.1.1
+REF=v0.2.0
 curl -fsSL "<repo-url>/archive/refs/tags/$REF.tar.gz" | tar xz -C /root
 cd "/root/approval-broker-${REF#v}"
 ```
@@ -47,21 +47,26 @@ Write your `config.toml` from `deploy/config.example.toml`. Set
 on the broker host:
 
 ```sh
-deploy/install.sh <repo-url> v0.1.1 --config /root/config.toml [--sudoers /root/sudoers]
+deploy/install.sh <repo-url> v0.2.0 --config /root/config.toml [--sudoers /root/sudoers]
+# or, with the config in a git repo (needed for self-updates; see docs/self-update.md):
+deploy/install.sh <repo-url> v0.2.0 --config-repo /root/<config-repo> --config-commit <sha>
 ```
 
 It does the following:
 - switches apt to HTTPS and installs packages
 - restricts SSH to key-based logins (password logins off)
 - creates the `approval-broker` user
-- installs the code at that ref with pinned dependencies into `/opt/approval-broker`
-- installs the config and the systemd unit
+- builds a release in `/opt/approval-broker/releases/<ref>-<config>/` (code at that ref, a venv with
+  pinned dependencies, and the config), then points `/opt/approval-broker/current` at it
+- installs the systemd units, including `approval-broker-update.path` for self-updates
+- if the secrets exist, restarts the service and health-checks it, and switches back to the previous
+  release if it isn't healthy
 
 The service won't start until the secrets exist.
 
 ## 4. Secrets (approver only, over SSH on the broker host)
 ```sh
-/opt/approval-broker/deploy/setup-secrets.sh
+/opt/approval-broker/current/app/deploy/setup-secrets.sh
 ```
 It asks for the channel ID, your user ID and the bot token (the token isn't echoed). It shows a
 TOTP QR code to scan and checks one code before writing anything. Then it starts the service.
@@ -89,6 +94,20 @@ Have the agent run each of these. You approve, deny or ignore in Discord:
 4. One you ignore. It should expire (exit 78).
 
 ## Upgrading
-Merge a change and release it. Then, over SSH on the broker host, download that release and run
-`deploy/install.sh <repo-url> <new-ref>` from it. The existing config is kept unless you pass
-`--config`. If the new version doesn't install, the previous one is restored.
+
+**Self-update (recommended once it's set up).** Add `[update]` and the `self-update` action to the
+config (see `deploy/config.example.toml`). The agent then asks for an update to a tag and config
+commit, and you approve it in Discord like any other request. See
+[`docs/self-update.md`](../docs/self-update.md).
+
+**By hand.** Over SSH on the broker host, download the new release and run its `deploy/install.sh`
+with the new ref. Without `--config` or `--config-repo`, it keeps the current release's config.
+If the new release fails its health check, the previous one is switched back in.
+
+**Rolling back.** `approval-broker-update rollback` swaps `current` and `previous`. It is
+health-checked, and undone if the previous release isn't healthy.
+
+**From v0.1.x.** Run v0.2's `install.sh` once by hand, as above. It moves the old install to
+`/opt/approval-broker-legacy`, and moves it back if the new release fails. Delete it once you're
+happy. Also reinstall the agent host's client from the new release (step 5), for
+`request-elevated update-status`.
