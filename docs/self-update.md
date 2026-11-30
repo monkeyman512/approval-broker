@@ -51,7 +51,9 @@ health detail, rather than `rollback_failed`.
 Before switching, the preflight also runs:
 
 - `check-config` on the new config, resolving executables under `current/` against the new release
-- the release's own unit tests, as the broker user (`run_tests`)
+- the release's own unit tests, as the broker user (`run_tests`), then the config repo's `tests/`
+  if it has one (for example, tests of helper scripts the config's actions run), run from
+  `config/` with the release's Python
 - `visudo -c` on a new sudoers file
 
 ## Guards

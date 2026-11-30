@@ -421,18 +421,18 @@ def cmd_request(paths: Paths, ref: str, config_commit: str) -> int:
 TEST_LINE_RE = re.compile(r"(test_\w+) \(([\w.]+)\) \.\.\.")
 
 
-def summarize_test_failure(returncode: int, output: str) -> str:
+def summarize_test_failure(returncode: int, output: str, label: str = "unit tests") -> str:
     """The parts of a unittest -v run that say what broke: the running test, its stack, FAIL/ERROR sections."""
     lines = [ln for ln in output.splitlines() if not ln.lstrip().startswith("Binary file")]  # C stack (3.14+)
     if returncode == 124:
         running = TEST_LINE_RE.findall(output)
-        head = f"the release's unit tests hung and were aborted after {TEST_TIMEOUT_SECONDS}s"
+        head = f"the release's {label} hung and were aborted after {TEST_TIMEOUT_SECONDS}s"
         if running:
             head += f"; running: {running[-1][0]} ({running[-1][1]})"
         frames = [ln.strip() for ln in lines if ln.lstrip().startswith('File "')][:20]
         return head + ("\nstack (most recent call first):\n" + "\n".join(frames) if frames else "")
     failing = [ln for ln in lines if ln.startswith(("FAIL: ", "ERROR: "))]
-    return (f"the release's unit tests failed (exit {returncode})"
+    return (f"the release's {label} failed (exit {returncode})"
             + ("; " + "; ".join(failing[:10]) if failing else "") + "\n" + tail("\n".join(lines), 1500))
 
 
@@ -518,17 +518,22 @@ class Env:
         self.run([str(rel / "venv/bin/approval-broker"), "check-config", "--config", str(rel / "config/config.toml"),
                   "--current-release", str(rel)], user=user)
         notes.append("config check passed")
-        if settings.run_tests and (rel / "app/tests").is_dir():
-            # timeout(1) runs inside runuser (which may start its own session), so a hung test gets
-            # SIGABRT: faulthandler prints every thread's stack, and -v names the test, in the error.
-            p = self.run(["timeout", "-s", "ABRT", "-k", "15", str(TEST_TIMEOUT_SECONDS),
-                          str(rel / "venv/bin/python"), "-X", "faulthandler", "-m", "unittest", "discover", "-v",
-                          "-s", "tests", "-t", "."], cwd=rel / "app", user=user, timeout=TEST_TIMEOUT_SECONDS + 60,
-                         check=False)
-            if p.returncode != 0:
-                raise StepError(summarize_test_failure(p.returncode, _text(p.stderr) + _text(p.stdout)))
-            notes.append("unit tests passed")
+        if settings.run_tests:
+            # The public code's tests, then the config repo's own tests (e.g. for its helper scripts).
+            for where, label in (("app", "unit tests"), ("config", "config repo tests")):
+                if (rel / where / "tests").is_dir():
+                    self.run_tests(rel, rel / where, label, user)
+                    notes.append(f"{label} passed")
         return notes
+
+    def run_tests(self, rel: Path, cwd: Path, label: str, user: str | None) -> None:
+        # timeout(1) runs inside runuser (which may start its own session), so a hung test gets
+        # SIGABRT: faulthandler prints every thread's stack, and -v names the test, in the error.
+        p = self.run(["timeout", "-s", "ABRT", "-k", "15", str(TEST_TIMEOUT_SECONDS),
+                      str(rel / "venv/bin/python"), "-X", "faulthandler", "-m", "unittest", "discover", "-v",
+                      "-s", "tests", "-t", "."], cwd=cwd, user=user, timeout=TEST_TIMEOUT_SECONDS + 60, check=False)
+        if p.returncode != 0:
+            raise StepError(summarize_test_failure(p.returncode, _text(p.stderr) + _text(p.stdout), label))
 
     def visudo_check(self, path: Path) -> None:
         self.run(["visudo", "-c", "-q", "-f", str(path)])
