@@ -87,6 +87,9 @@ KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 X11Forwarding no
 CONF
+    # sshd -t needs its privilege-separation directory. ssh.service creates it at start, so it's
+    # missing when ssh is socket-activated or the service was restarted since boot.
+    install -d -m 0755 /run/sshd
     sshd -t
     systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
 fi

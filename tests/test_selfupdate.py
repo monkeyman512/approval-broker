@@ -399,3 +399,73 @@ class SelfUpdateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EnvRunTests(unittest.TestCase):
+    """The real Env.run and preflight: hangs end in a bounded time, with enough detail to fix them."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ab-run-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.env = su.Env(su.Paths.under(self.tmp))
+
+    def test_timeout_kills_the_whole_process_group(self):
+        """Killing only the direct child (runuser) would leave e.g. a hung test process running."""
+        import time
+        pidfile = self.tmp / "bg.pid"
+        start = time.monotonic()
+        with self.assertRaisesRegex(su.StepError, "timed out after 1s"):
+            self.env.run(["sh", "-c", f"sleep 30 & echo $! > {pidfile}; sleep 30"], timeout=1)
+        self.assertLess(time.monotonic() - start, 8)
+        bg = int(pidfile.read_text())
+        for _ in range(50):
+            try:
+                os.kill(bg, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(bg, 9)
+            self.fail("the background child survived the timeout")
+
+    def test_stdin_is_not_the_terminal(self):
+        self.assertEqual(self.env.run(["sh", "-c", "cat; echo done"], timeout=5).stdout.strip(), "done")
+
+    def test_hung_release_test_is_aborted_and_named(self):
+        import sys
+        import time
+        from unittest import mock
+        rel = self.tmp / "rel"
+        (rel / "venv/bin").mkdir(parents=True)
+        (rel / "venv/bin/approval-broker").write_text("#!/bin/sh\nexit 0\n")
+        (rel / "venv/bin/approval-broker").chmod(0o755)
+        (rel / "venv/bin/python").symlink_to(sys.executable)
+        (rel / "app/tests").mkdir(parents=True)
+        (rel / "app/tests/__init__.py").write_text("")
+        (rel / "app/tests/test_hang.py").write_text(
+            "import time, unittest\nclass T(unittest.TestCase):\n    def test_hangs_forever(self):\n        time.sleep(120)\n")
+        (rel / "config").mkdir()
+        start = time.monotonic()
+        with mock.patch.object(su, "TEST_TIMEOUT_SECONDS", 2):
+            with self.assertRaises(su.StepError) as cm:
+                self.env.preflight(rel, su.Settings(public_repo="x"))
+        msg = str(cm.exception)
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertIn("hung and were aborted after 2s; running: test_hangs_forever (tests.test_hang.T.test_hangs_forever)", msg)
+        self.assertIn('test_hang.py", line 4', msg)  # faulthandler's stack points at the line
+        self.assertNotIn("Binary file", msg)
+
+    def test_failing_release_test_is_named(self):
+        import sys
+        rel = self.tmp / "rel"
+        (rel / "venv/bin").mkdir(parents=True)
+        (rel / "venv/bin/approval-broker").write_text("#!/bin/sh\nexit 0\n")
+        (rel / "venv/bin/approval-broker").chmod(0o755)
+        (rel / "venv/bin/python").symlink_to(sys.executable)
+        (rel / "app/tests").mkdir(parents=True)
+        (rel / "app/tests/__init__.py").write_text("")
+        (rel / "app/tests/test_bad.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_wrong(self):\n        self.assertEqual(1, 2)\n")
+        with self.assertRaises(su.StepError) as cm:
+            self.env.preflight(rel, su.Settings(public_repo="x"))
+        self.assertIn("unit tests failed (exit 1); FAIL: test_wrong (tests.test_bad.T.test_wrong)", str(cm.exception))

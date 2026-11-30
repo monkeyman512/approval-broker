@@ -16,6 +16,9 @@ StateDirectoryMode=0700
 UMask=0077
 Restart=on-failure
 RestartSec=5
+# Stop gives running commands 10s, then exits. Don't wait the default 90s if that hangs
+# (an update restarts the service).
+TimeoutStopSec=30
 
 # Hardening note: approved commands are children of this service, so options
 # like ProtectSystem=, ProtectHome=, PrivateTmp= and NoNewPrivileges= would
