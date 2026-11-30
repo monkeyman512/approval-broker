@@ -36,6 +36,11 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         self.audit_path = self.tmp / "audit.jsonl"
         self.broker = Broker(self.cfg, self.guard, self.notifier, AuditLog(self.audit_path), clock=clock)
 
+    async def asyncTearDown(self):
+        # Let commands a test started finish. Tearing down the loop would cancel them mid-start,
+        # and on Python 3.13 cancelling a subprocess that is still starting can wait forever.
+        await asyncio.wait_for(self.broker.drain(), 30)
+
     def code(self, offset=0):
         return totp(KEY, self.now[0] + offset)
 

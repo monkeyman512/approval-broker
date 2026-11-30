@@ -50,6 +50,7 @@ import re
 import secrets as pysecrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -69,6 +70,7 @@ ID_RE = re.compile(r"^u-\d{8}T\d{6}-[0-9a-f]{6}$")
 TERMINAL = frozenset({"succeeded", "failed", "rolled_back", "rollback_failed", "rejected"})
 SPOOL_MAX_BYTES = 4096
 LOG_LINES = 200
+TEST_TIMEOUT_SECONDS = 300  # the release's unit tests; then SIGABRT (stack dump), then SIGKILL
 ECHO = True  # print progress (to the journal); tests turn it off
 
 
@@ -416,6 +418,30 @@ def cmd_request(paths: Paths, ref: str, config_commit: str) -> int:
 # Side effects. Tests replace the ones that need root, systemd or the network.
 
 
+TEST_LINE_RE = re.compile(r"(test_\w+) \(([\w.]+)\) \.\.\.")
+
+
+def summarize_test_failure(returncode: int, output: str) -> str:
+    """The parts of a unittest -v run that say what broke: the running test, its stack, FAIL/ERROR sections."""
+    lines = [ln for ln in output.splitlines() if not ln.lstrip().startswith("Binary file")]  # C stack (3.14+)
+    if returncode == 124:
+        running = TEST_LINE_RE.findall(output)
+        head = f"the release's unit tests hung and were aborted after {TEST_TIMEOUT_SECONDS}s"
+        if running:
+            head += f"; running: {running[-1][0]} ({running[-1][1]})"
+        frames = [ln.strip() for ln in lines if ln.lstrip().startswith('File "')][:20]
+        return head + ("\nstack (most recent call first):\n" + "\n".join(frames) if frames else "")
+    failing = [ln for ln in lines if ln.startswith(("FAIL: ", "ERROR: "))]
+    return (f"the release's unit tests failed (exit {returncode})"
+            + ("; " + "; ".join(failing[:10]) if failing else "") + "\n" + tail("\n".join(lines), 1500))
+
+
+def _text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else value.decode("utf-8", "replace")
+
+
 def tail(text: str, n: int = 1500) -> str:
     text = text.strip()
     return text if len(text) <= n else "..." + text[-n:]
@@ -439,15 +465,28 @@ class Env:
                "HOME": home, "GIT_TERMINAL_PROMPT": "0", "PYTHONDONTWRITEBYTECODE": "1"}
         # Hosts behind a proxy need it for git and pip.
         env.update({k: v for k, v in os.environ.items() if k.lower() in ("http_proxy", "https_proxy", "no_proxy")})
+        # Own process group and no terminal stdin: on timeout the whole group is killed, so a child
+        # that keeps the output pipes open can't make us wait forever.
         try:
-            p = subprocess.run(argv, cwd=cwd, env=env, input=input, capture_output=True, timeout=timeout, text=text)
-        except subprocess.TimeoutExpired:
-            raise StepError(f"{shlex.join(argv)} timed out after {timeout:.0f}s") from None
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, text=text, start_new_session=True,
+                                    stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError as e:
             raise StepError(f"{argv[0]}: {e}") from None
+        try:
+            out, err = proc.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
+            try:
+                out, err = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                out, err = ("", "") if text else (b"", b"")
+            raise StepError(f"{shlex.join(argv)} timed out after {timeout:.0f}s: {tail(_text(err or out), 2500)}") from None
+        p = subprocess.CompletedProcess(argv, proc.returncode, out, err)
         if check and p.returncode != 0:
-            out = p.stderr or p.stdout
-            raise StepError(f"{shlex.join(argv)} exited {p.returncode}: {tail(out if isinstance(out, str) else out.decode('utf-8', 'replace'))}")
+            raise StepError(f"{shlex.join(argv)} exited {p.returncode}: {tail(_text(p.stderr or p.stdout), 2500)}")
         return p
 
     def git(self, *args: str, cwd: Path | None = None, text: bool = True):
@@ -480,8 +519,14 @@ class Env:
                   "--current-release", str(rel)], user=user)
         notes.append("config check passed")
         if settings.run_tests and (rel / "app/tests").is_dir():
-            self.run([str(rel / "venv/bin/python"), "-m", "unittest", "discover", "-q", "-s", "tests", "-t", "."],
-                     cwd=rel / "app", user=user, timeout=600)
+            # timeout(1) runs inside runuser (which may start its own session), so a hung test gets
+            # SIGABRT: faulthandler prints every thread's stack, and -v names the test, in the error.
+            p = self.run(["timeout", "-s", "ABRT", "-k", "15", str(TEST_TIMEOUT_SECONDS),
+                          str(rel / "venv/bin/python"), "-X", "faulthandler", "-m", "unittest", "discover", "-v",
+                          "-s", "tests", "-t", "."], cwd=rel / "app", user=user, timeout=TEST_TIMEOUT_SECONDS + 60,
+                         check=False)
+            if p.returncode != 0:
+                raise StepError(summarize_test_failure(p.returncode, _text(p.stderr) + _text(p.stdout)))
             notes.append("unit tests passed")
         return notes
 
