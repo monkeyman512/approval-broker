@@ -17,10 +17,18 @@ from .broker import Broker, RateLimited, Unavailable
 from .commands import RequestError
 
 MAX_WAIT_SECONDS = 55
+# On stop, wait this long for in-flight requests. Long-polls last up to MAX_WAIT_SECONDS, and
+# aiohttp's default (60s) outlasts systemd's TimeoutStopSec, so every restart with a waiting
+# client ended in SIGKILL. Clients retry or report the broker as unavailable.
+SHUTDOWN_GRACE_SECONDS = 3
 
 
 def _error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
+
+
+def make_runner(app: web.Application) -> web.AppRunner:
+    return web.AppRunner(app, shutdown_timeout=SHUTDOWN_GRACE_SECONDS)
 
 
 def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Paths | None = None) -> web.Application:

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from approval_broker.api import create_app
+from approval_broker.api import SHUTDOWN_GRACE_SECONDS, create_app, make_runner
 from approval_broker.audit import AuditLog
 from approval_broker.broker import Broker, Status
 from approval_broker.totp import TotpGuard, totp
@@ -27,7 +27,7 @@ class ApiClientTests(unittest.IsolatedAsyncioTestCase):
         cfg, tmp = make_config()
         self.notifier = FakeNotifier()
         self.broker = Broker(cfg, TotpGuard(SECRET, None), self.notifier, AuditLog(tmp / "audit.jsonl"))
-        self.runner = web.AppRunner(create_app(self.broker, TOKEN))
+        self.runner = make_runner(create_app(self.broker, TOKEN))
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
         await site.start()
@@ -55,6 +55,20 @@ class ApiClientTests(unittest.IsolatedAsyncioTestCase):
                 return self.notifier.posted[n - 1]
             await asyncio.sleep(0.05)
         self.fail("request never arrived")
+
+    async def test_stop_does_not_wait_for_long_polls(self):
+        """A client waiting on a long-poll must not hold up a stop past systemd's TimeoutStopSec."""
+        import time
+        sub = await self.client("run", "--detach", "--action", "echo", "-p", "word=hi", "--reason", "r")
+        out, _ = await sub.communicate()
+        req_id = out.decode().strip()
+        waiter = await self.client("status", req_id, "--wait")
+        await asyncio.sleep(1)  # the client is now inside a ?wait=50 long-poll
+        start = time.monotonic()
+        await self.runner.cleanup()
+        self.assertLess(time.monotonic() - start, SHUTDOWN_GRACE_SECONDS + 5)
+        _, err = await waiter.communicate()
+        self.assertEqual(waiter.returncode, 69, err)  # broker unavailable, reported, not a hang
 
     async def test_list(self):
         proc = await self.client("list")
