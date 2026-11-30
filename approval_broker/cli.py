@@ -37,7 +37,7 @@ def check_not_writable_by_others(path: Path) -> None:
 async def serve(cfg: Config) -> None:
     from aiohttp import web
 
-    from .api import create_app
+    from .api import create_app, make_runner
     from .audit import AuditLog
     from .broker import TERMINAL, Broker, Status
     from .discord_bot import DiscordNotifier
@@ -56,7 +56,7 @@ async def serve(cfg: Config) -> None:
     broker = Broker(cfg, guard, notifier, audit)
     await notifier.start(broker)
 
-    runner = web.AppRunner(create_app(broker, cfg.secrets.api_token))
+    runner = make_runner(create_app(broker, cfg.secrets.api_token))
     await runner.setup()
     await web.TCPSite(runner, cfg.listen_host, cfg.listen_port).start()
     expiry = asyncio.create_task(broker.expire_loop())
