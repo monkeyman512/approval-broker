@@ -68,14 +68,38 @@ print("   allowedDomains:", domains)
 print("   APPROVAL_BROKER_URL:", url)
 EOF
 
-echo "== Managed CLAUDE.md"
-if grep -qF "$MARK" "$CLAUDE_MD"; then
-    echo "   usage section already present"
-else
-    cp -p "$CLAUDE_MD" "$CLAUDE_MD.$STAMP"
-    { echo; echo "$MARK"; sed -n '/^## Privileged actions/,$p' "$HERE/docs/claude-usage.md"; } >> "$CLAUDE_MD"
-    echo "   appended the 'Privileged actions' section"
-fi
+echo "== Managed CLAUDE.md (backup .$STAMP)"
+# The section sits between MARK and its end marker, so a newer release can replace it.
+# v0.1 wrote only MARK, with the section at the end of the file.
+cp -p "$CLAUDE_MD" "$CLAUDE_MD.$STAMP"
+SECTION="$(sed -n '/^## Privileged actions/,$p' "$HERE/docs/claude-usage.md")" \
+python3 - "$CLAUDE_MD" "$MARK" <<'PY'
+import difflib, os, sys
+path, mark = sys.argv[1:]
+end = mark.replace("<!-- ", "<!-- /")
+section = f"{mark}\n{os.environ['SECTION'].rstrip()}\n{end}\n"
+text = open(path).read()
+if end in text and mark in text:
+    new = text[:text.index(mark)] + section.rstrip("\n") + text[text.index(end) + len(end):]
+elif mark in text:
+    rest = text[text.index(mark):]
+    if sum(1 for line in rest.splitlines() if line.startswith("## ")) > 1:
+        sys.exit("   the old section isn't the last thing in the file; update it by hand")
+    new = text[:text.index(mark)] + section
+else:
+    new = text.rstrip("\n") + "\n\n" + section
+if new == text:
+    print("   usage section is up to date")
+else:
+    sys.stdout.writelines(difflib.unified_diff(text.splitlines(True), new.splitlines(True), "before", "after", n=1))
+    st = os.stat(path)
+    with open(path + ".tmp", "w") as f:
+        f.write(new)
+    os.chmod(path + ".tmp", st.st_mode & 0o777)
+    os.chown(path + ".tmp", st.st_uid, st.st_gid)
+    os.replace(path + ".tmp", path)
+    print("   usage section written")
+PY
 
 echo
 echo "Done. Start a new Claude Code session so it picks up the new settings."

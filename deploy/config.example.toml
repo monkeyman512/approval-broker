@@ -33,6 +33,23 @@ max_command_chars = 1500
 # broker host this mostly guards against mistakes; on the agent's own host it matters.
 untrusted_paths = ["/home", "/tmp", "/var/tmp", "/dev/shm", "/run/user"]
 
+# Self-update (docs/self-update.md). Read by approval-broker-update, which runs as root.
+# For a self-update, the settings of the release that is *running* apply, so a change
+# here takes effect from the update after the one that deploys it.
+[update]
+public_repo = "https://github.com/<owner>/approval-broker.git"
+config_repo = "/root/<config-repo>"   # root's clone of the repo holding this file (fetched before each update)
+config_branch = "main"                # the config commit must be on this branch
+keep_releases = 5
+health_timeout_seconds = 120
+run_tests = true                      # run the release's unit tests before switching to it
+allow_sudoers_change = false          # a self-update that changes sudoers is refused; install those by hand
+# Optional, recommended when the config repo's main branch isn't protected (e.g. a private repo
+# on GitHub Free): the config commit must be the merge commit of a PR merged by this login.
+# require_merged_by = "<your-github-login>"
+# github_repo = "<owner>/<config-repo>"
+# github_token_file = "/etc/approval-broker/github-token"   # fine-grained, read-only: Pull requests + Metadata
+
 [defaults]
 run_as = ""                    # "" = the broker's own user; otherwise run via `sudo -n -u <user>`
 
@@ -78,3 +95,17 @@ timeout_seconds = 900
 # timeout_seconds = 300
 # [actions.redeploy-app.params.app]
 # pattern = "^[a-z0-9_-]{1,40}$"
+
+# Lets the agent ask for the broker to update itself to a release tag plus a config
+# commit. Runs as the broker user: it only queues the request. approval-broker-update
+# (root) checks it, builds the release, switches, health-checks and rolls back on failure.
+[actions.self-update]
+description = "Update the broker to a release tag and config commit; health-checked, rolls back on failure"
+argv = ["/opt/approval-broker/current/venv/bin/approval-broker-update", "request", "{tag}", "{config}"]
+timeout_seconds = 30
+[actions.self-update.params.tag]
+pattern = "^v[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$"
+description = "release tag"
+[actions.self-update.params.config]
+pattern = "^[0-9a-f]{40}$"
+description = "full SHA of the config commit (a merge commit on main)"

@@ -1,38 +1,49 @@
 #!/bin/bash
-# Install or upgrade the broker. Run as root on the broker host (Debian 13+):
+# Prepare the broker host and install a release. Run as root on the broker host (Debian 13+):
 #
-#   install.sh <repo-url> <ref> [--config FILE] [--sudoers FILE]
+#   install.sh <repo-url> <ref> --config FILE [--sudoers FILE]
+#   install.sh <repo-url> <ref> --config-repo DIR --config-commit SHA
+#   install.sh <repo-url> <ref>                      (later installs: keep the current config)
 #
 # <ref> is a release tag or a full commit SHA. The code is fetched from the
 # repo at that ref, so what runs is what was reviewed and merged, whatever is
 # in the directory this script came from. Protect release tags in the repo so
 # only the approver can create them, or pin a commit SHA you reviewed.
 #
-# --config   your config.toml (see deploy/config.example.toml). Required on the
-#            first install; later installs keep the existing one if omitted.
-# --sudoers  a sudoers file for actions that use run_as (see deploy/sudoers.example).
-#            If omitted, any existing broker sudoers file is left as it is.
+# Each install is a new release in /opt/approval-broker/releases/<ref>-<config>/ with
+# its own code, venv and config. /opt/approval-broker/current points at the running one
+# and /opt/approval-broker/previous at the one before. If the new release fails its health
+# check, the previous one is switched back in. (A v0.1 install is moved aside first and
+# restored if the first versioned install fails.)
+#
+# --config         your config.toml (see deploy/config.example.toml)
+# --sudoers        a sudoers file for actions that use run_as (see deploy/sudoers.example)
+# --config-repo    a git clone holding config.toml (and optionally sudoers) at its root;
+#                  --config-commit must be on its main branch. Needed for self-updates.
 set -euo pipefail
 
-usage() { sed -n '2,14p' "$0" >&2; exit 2; }
+usage() { sed -n '2,22p' "$0" >&2; exit 2; }
 [ $# -ge 2 ] || usage
 REPO="$1"; REF="$2"; shift 2
-CONFIG=""; SUDOERS=""
+CONFIG=""; SUDOERS=""; CONFIG_REPO=""; CONFIG_COMMIT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --config) CONFIG="${2:?}"; shift 2 ;;
         --sudoers) SUDOERS="${2:?}"; shift 2 ;;
+        --config-repo) CONFIG_REPO="${2:?}"; shift 2 ;;
+        --config-commit) CONFIG_COMMIT="${2:?}"; shift 2 ;;
         *) usage ;;
     esac
 done
+[ -z "$CONFIG_REPO" ] || [ -z "$CONFIG$SUDOERS" ] || { echo "use --config-repo or --config/--sudoers, not both" >&2; exit 2; }
 
 APP=/opt/approval-broker
 ETC=/etc/approval-broker
 USER_NAME=approval-broker
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root on the broker host" >&2; exit 1; }
-if [ -z "$CONFIG" ] && [ ! -f "$ETC/config.toml" ]; then
-    echo "first install: pass --config FILE" >&2; exit 1
+if [ -z "$CONFIG$CONFIG_REPO" ] && [ ! -e "$APP/current" ] && [ ! -f "$ETC/config.toml" ]; then
+    echo "first install: pass --config FILE or --config-repo DIR" >&2; exit 1
 fi
 [ -z "$CONFIG" ] || [ -f "$CONFIG" ] || { echo "no such file: $CONFIG" >&2; exit 1; }
 [ -z "$SUDOERS" ] || [ -f "$SUDOERS" ] || { echo "no such file: $SUDOERS" >&2; exit 1; }
@@ -93,54 +104,27 @@ if ! id "$USER_NAME" >/dev/null 2>&1; then
         --shell /usr/sbin/nologin "$USER_NAME"
 fi
 
-echo "== Code at $REF"
-NEW="$APP.new"
-rm -rf "$NEW"
-git clone --quiet "$REPO" "$NEW"
-git -C "$NEW" -c advice.detachedHead=false checkout --quiet "$REF"
-COMMIT="$(git -C "$NEW" rev-parse HEAD)"
-echo "   commit $COMMIT"
+echo "== Directories"
+install -d -m 0755 -o root -g root "$ETC" /var/lib/approval-broker-update
+install -d -m 0700 -o "$USER_NAME" -g "$USER_NAME" /var/lib/approval-broker
 
-echo "== Switch to the new version"
-systemctl stop approval-broker.service 2>/dev/null || true
-rm -rf "$APP.old"
-[ -d "$APP" ] && mv "$APP" "$APP.old"
-mv "$NEW" "$APP"
-rollback() {
-    echo "!! install failed; restoring the previous version" >&2
-    rm -rf "$APP"
-    if [ -d "$APP.old" ]; then
-        mv "$APP.old" "$APP"
-        [ -f "$ETC/secrets.toml" ] && systemctl start approval-broker.service
-    fi
-    exit 1
-}
-# Build the venv in its final location (venvs hard-code their path).
-python3 -m venv "$APP/venv" || rollback
-"$APP/venv/bin/pip" install --quiet --no-cache-dir --disable-pip-version-check \
-    -c "$APP/deploy/constraints.txt" "$APP" || rollback
-echo "$REF $COMMIT" > "$APP/DEPLOYED"
-chown -R root:root "$APP"
-chmod -R go-w "$APP"
+echo "== Updater at $REF"
+# Run the installer from the ref being installed, not from wherever this script came from.
+SRC="$(mktemp -d /root/.approval-broker-src.XXXXXX)"
+trap 'rm -rf "$SRC"' EXIT
+git clone --quiet "$REPO" "$SRC/app"
+if [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then CHECKOUT="refs/tags/$REF"; else CHECKOUT="$REF"; fi
+git -C "$SRC/app" -c advice.detachedHead=false checkout --quiet "$CHECKOUT"
 
-echo "== Config"
-install -d -m 0755 -o root -g root "$ETC"
-[ -z "$CONFIG" ] || install -m 0644 -o root -g root "$CONFIG" "$ETC/config.toml"
-[ -z "$SUDOERS" ] || install -m 0440 -o root -g root "$SUDOERS" /etc/sudoers.d/approval-broker
-
-install -m 0644 -o root -g root "$APP/deploy/approval-broker.service" /etc/systemd/system/approval-broker.service
-systemctl daemon-reload
-systemctl enable approval-broker.service >/dev/null 2>&1
-
-echo "== Check"
-runuser -u "$USER_NAME" -- "$APP/venv/bin/approval-broker" check-config --config "$ETC/config.toml" \
-    || echo "   (if this is about discord_file: setup-secrets.sh creates it)"
-
-if [ -f "$ETC/secrets.toml" ]; then
-    systemctl restart approval-broker.service
-    sleep 3
-    systemctl --no-pager --lines=15 status approval-broker.service || true
-else
-    echo
-    echo "Installed $REF ($COMMIT). Next: $APP/deploy/setup-secrets.sh"
+ARGS=(install --public-repo "$REPO" --ref "$REF")
+if [ -n "$CONFIG_REPO" ]; then
+    ARGS+=(--config-repo "$CONFIG_REPO" --config-commit "$CONFIG_COMMIT")
+elif [ -n "$CONFIG" ]; then
+    ARGS+=(--config-file "$CONFIG")
+    [ -z "$SUDOERS" ] || ARGS+=(--sudoers "$SUDOERS")
+elif [ ! -e "$APP/current" ] && [ -f "$ETC/config.toml" ]; then
+    # Upgrading a v0.1 install without new config: carry its config (and sudoers) over.
+    ARGS+=(--config-file "$ETC/config.toml")
+    [ -f /etc/sudoers.d/approval-broker ] && ARGS+=(--sudoers /etc/sudoers.d/approval-broker)
 fi
+python3 -I "$SRC/app/approval_broker/selfupdate.py" "${ARGS[@]}"

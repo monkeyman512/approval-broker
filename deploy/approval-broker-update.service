@@ -1,0 +1,14 @@
+[Unit]
+Description=Approval broker: apply a queued, approved self-update
+# Started by approval-broker-update.path when the broker's self-update action queues a request.
+# A separate unit, so restarting approval-broker.service doesn't stop the update half-way.
+ConditionPathExists=/opt/approval-broker/current
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Runs the updater of the release that is current (known good) when the update starts.
+ExecStart=/opt/approval-broker/current/venv/bin/approval-broker-update run
+Environment=HOME=/root
+TimeoutStartSec=30min

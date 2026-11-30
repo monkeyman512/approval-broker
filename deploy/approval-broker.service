@@ -9,7 +9,8 @@ ConditionPathExists=/etc/approval-broker/secrets.toml
 Type=simple
 User=approval-broker
 Group=approval-broker
-ExecStart=/opt/approval-broker/venv/bin/approval-broker serve --config /etc/approval-broker/config.toml
+# Releases live in /opt/approval-broker/releases/<id>; "current" is switched by approval-broker-update.
+ExecStart=/opt/approval-broker/current/venv/bin/approval-broker serve --config /opt/approval-broker/current/config/config.toml
 StateDirectory=approval-broker
 StateDirectoryMode=0700
 UMask=0077

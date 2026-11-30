@@ -6,11 +6,13 @@ TOTP code. The optional bearer token only limits who can submit requests.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 
 from aiohttp import web
 
+from . import selfupdate
 from .broker import Broker, RateLimited, Unavailable
 from .commands import RequestError
 
@@ -21,7 +23,9 @@ def _error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
 
 
-def create_app(broker: Broker, api_token: str = "") -> web.Application:
+def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Paths | None = None) -> web.Application:
+    paths = update_paths or selfupdate.DEFAULT_PATHS
+
     @web.middleware
     async def auth(request: web.Request, handler):
         if api_token:
@@ -78,8 +82,31 @@ def create_app(broker: Broker, api_token: str = "") -> web.Application:
             return _error(404, "unknown request")
         return web.json_response(req.view())
 
+    async def update_status(request: web.Request) -> web.Response:
+        """Results written by the root updater; read-only, and nothing here can start an update."""
+        update_id = request.match_info["id"]
+        if update_id != "latest" and not selfupdate.ID_RE.fullmatch(update_id):
+            return _error(400, "update ID must look like u-YYYYMMDDTHHMMSS-xxxxxx, or be 'latest'")
+        try:
+            wait = max(0.0, min(float(request.query.get("wait", "0")), MAX_WAIT_SECONDS))
+        except ValueError:
+            return _error(400, "wait must be a number")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        view = selfupdate.read_result(paths, update_id)
+        first = (view or {}).get("status"), len((view or {}).get("log") or [])
+        while loop.time() < deadline and (view is None or view.get("status") not in selfupdate.TERMINAL):
+            await asyncio.sleep(1)
+            view = selfupdate.read_result(paths, update_id)
+            if view is not None and ((view.get("status"), len(view.get("log") or [])) != first):
+                break
+        if view is None:
+            return _error(404, "no such update" if update_id != "latest" else "no updates yet")
+        return web.json_response(view)
+
     app = web.Application(middlewares=[auth], client_max_size=64 * 1024)
     app.router.add_get("/v1/actions", list_actions)
     app.router.add_post("/v1/requests", submit)
     app.router.add_get("/v1/requests/{id}", status)
+    app.router.add_get("/v1/updates/{id}", update_status)
     return app
