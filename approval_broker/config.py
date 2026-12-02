@@ -34,6 +34,24 @@ class ActionSpec:
     run_as: str
     cwd: str
     timeout_seconds: int
+    preapprovable: bool = False  # the action's own opt-in; a [[preapproved]] rule is still needed
+
+
+ANNOUNCE = ("silent", "none")
+
+
+@dataclass(frozen=True)
+class PreapprovalRule:
+    """Requests for exactly this action with exactly these parameter values run without a decision."""
+
+    name: str
+    action: str
+    params: dict[str, frozenset[str]]  # every parameter of the action -> its allowed exact values
+    announce: str = "silent"  # "silent": a Discord message without a notification; "none": audit log only
+
+    def matches(self, action: str, params: dict[str, str]) -> bool:
+        return action == self.action and set(params) == set(self.params) and all(
+            params[k] in self.params[k] for k in params)
 
 
 @dataclass(frozen=True)
@@ -55,6 +73,7 @@ class Policy:
     output_limit_bytes: int = 16000
     max_reason_chars: int = 1000
     max_command_chars: int = 1500
+    max_preapproved_per_hour: int = 120
     untrusted_paths: tuple[str, ...] = tuple(DEFAULT_UNTRUSTED_PATHS)
 
 
@@ -78,6 +97,7 @@ class Config:
     raw: RawSpec
     secrets_file: Path
     discord_file: Path | None = None
+    preapproved: tuple[PreapprovalRule, ...] = ()
     secrets: Secrets | None = field(default=None, compare=False)
 
 
@@ -120,6 +140,11 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
     cwd = _str(table, "cwd", "/")
     if not os.path.isabs(cwd):
         raise ConfigError(f"action {name}: cwd must be absolute")
+    preapprovable = table.get("preapprovable", False)
+    if not isinstance(preapprovable, bool):
+        raise ConfigError(f"action {name}: preapprovable must be true or false")
+    if preapprovable and os.path.basename(argv[0]) == "approval-broker-update":
+        raise ConfigError(f"action {name}: updating the broker itself can never be pre-approved")
     return ActionSpec(
         name=name,
         description=_str(table, "description", ""),
@@ -128,7 +153,52 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
         run_as=_str(table, "run_as", default_run_as),
         cwd=cwd,
         timeout_seconds=_int(table, "timeout_seconds", 120, 1),
+        preapprovable=preapprovable,
     )
+
+
+def _parse_preapproved(items, actions: dict[str, ActionSpec]) -> tuple[PreapprovalRule, ...]:
+    """[[preapproved]] tables. Each names one preapprovable action and exact values for all its params."""
+    if items is None:
+        return ()
+    if not isinstance(items, list) or not all(isinstance(t, dict) for t in items):
+        raise ConfigError("preapproved must be an array of tables ([[preapproved]])")
+    rules, names = [], set()
+    for t in items:
+        name = t.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            raise ConfigError(f"preapproved rule name {name!r} must match {NAME_RE.pattern}")
+        if name in names:
+            raise ConfigError(f"preapproved rule {name}: the name is used twice")
+        names.add(name)
+        unknown = set(t) - {"name", "action", "params", "announce"}
+        if unknown:
+            raise ConfigError(f"preapproved rule {name}: unknown keys {sorted(unknown)}")
+        spec = actions.get(t.get("action"))
+        if spec is None:
+            raise ConfigError(f"preapproved rule {name}: no action {t.get('action')!r}")
+        if not spec.preapprovable:
+            raise ConfigError(f"preapproved rule {name}: action {spec.name} isn't marked preapprovable = true")
+        raw = t.get("params", {})
+        if not isinstance(raw, dict):
+            raise ConfigError(f"preapproved rule {name}: params must be a table")
+        if set(raw) != set(spec.params):
+            raise ConfigError(f"preapproved rule {name}: give exact values for every param of {spec.name} "
+                              f"({sorted(spec.params)}), and only those")
+        params: dict[str, frozenset[str]] = {}
+        for pname, value in raw.items():
+            values = [value] if isinstance(value, str) else value
+            if not isinstance(values, list) or not values or not all(isinstance(v, str) for v in values):
+                raise ConfigError(f"preapproved rule {name}: {pname} must be a string or a list of strings")
+            for v in values:
+                if not spec.params[pname].pattern.fullmatch(v):
+                    raise ConfigError(f"preapproved rule {name}: {pname}={v!r} doesn't match the action's pattern")
+            params[pname] = frozenset(values)
+        announce = t.get("announce", "silent")
+        if announce not in ANNOUNCE:
+            raise ConfigError(f"preapproved rule {name}: announce must be one of {ANNOUNCE}")
+        rules.append(PreapprovalRule(name, spec.name, params, announce))
+    return tuple(rules)
 
 
 def load_config(path: Path, load_secrets_file: bool = True) -> Config:
@@ -151,6 +221,7 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         output_limit_bytes=_int(pol, "output_limit_bytes", 16000, 256),
         max_reason_chars=_int(pol, "max_reason_chars", 1000, 1),
         max_command_chars=_int(pol, "max_command_chars", 1500, 16),
+        max_preapproved_per_hour=_int(pol, "max_preapproved_per_hour", 120, 1),
         untrusted_paths=tuple(os.path.normpath(p) for p in untrusted),
     )
 
@@ -210,6 +281,7 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         raw=raw_spec,
         secrets_file=Path(_str(data, "secrets_file", "/etc/approval-broker/secrets.toml")),
         discord_file=Path(discord_file) if discord_file else None,
+        preapproved=_parse_preapproved(data.get("preapproved"), actions),
     )
     if load_secrets_file:
         cfg = Config(**{**cfg.__dict__, "secrets": load_secrets(cfg.secrets_file)})

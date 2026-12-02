@@ -81,6 +81,14 @@ timeout_seconds = 60
 pattern = "^(nginx|postgresql)\\.service$"
 description = "service unit name"
 
+# Pre-approval (README: "Pre-approval"): this exact request runs without a decision. The action must
+# also say preapprovable = true; uncomment both to use it.
+# [[preapproved]]
+# name = "nginx-restart"
+# action = "restart-service"
+# params = {service = "nginx.service"}
+# announce = "silent"
+
 [actions.apt-upgrade]
 description = "Install pending package updates on this host"
 argv = ["apt-get", "-y", "upgrade"]

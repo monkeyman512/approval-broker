@@ -49,6 +49,8 @@ def render_embed(req: Request) -> discord.Embed:
         embed.add_field(name="Action", value=f"`{plan.action}`", inline=True)
     else:
         embed.add_field(name="Action", value="⚠️ free-form command", inline=True)
+    if req.preapproved_by:
+        embed.add_field(name="Pre-approved", value=f"rule `{req.preapproved_by}` (no code was needed)", inline=True)
     embed.add_field(name="Runs as", value=f"`{plan.run_as or 'broker user'}`", inline=True)
     embed.add_field(name="Working dir", value=f"`{plan.cwd}`", inline=True)
     embed.add_field(name="Timeout", value=f"{plan.timeout_seconds}s", inline=True)
@@ -65,7 +67,11 @@ def render_embed(req: Request) -> discord.Embed:
         embed.add_field(name="Result", value=summary, inline=False)
     if req.note and req.status is not Status.PENDING:
         embed.add_field(name="Note", value=code_block(req.note, 1000), inline=False)
-    embed.set_footer(text="Approve asks for a TOTP code. Deny needs no code.")
+    if req.preapproved_by:
+        embed.title = f"Pre-approved request {req.id}"
+        embed.set_footer(text="Ran without a decision: it matches a pre-approved rule in the reviewed config.")
+    else:
+        embed.set_footer(text="Approve asks for a TOTP code. Deny needs no code.")
     return embed
 
 
@@ -145,6 +151,11 @@ class DiscordNotifier:
     async def post(self, req: Request) -> None:
         assert self.channel is not None and self.broker is not None
         req.notify_ref = await self.channel.send(embed=render_embed(req), view=DecisionView(self.broker, req.id))
+
+    async def announce(self, req: Request) -> None:
+        """A pre-approved request that ran: on record in the channel, but sent silently (no notification)."""
+        assert self.channel is not None
+        await self.channel.send(embed=render_embed(req), silent=True)
 
     async def update(self, req: Request) -> None:
         msg = req.notify_ref

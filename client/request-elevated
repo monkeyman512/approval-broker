@@ -116,6 +116,12 @@ def cmd_list(args) -> int:
         print(f"    argv: {json.dumps(a['argv'])}   run_as: {a['run_as'] or 'broker user'}")
         for name, p in a["params"].items():
             print(f"    -p {name}=VALUE   must match /{p['pattern']}/  {p['description']}")
+    rules = info.get("preapproved") or []
+    if rules:
+        print("\npre-approved (these run without a decision; exactly these values only):")
+        for r in rules:
+            vals = "  ".join(f"{k}={'|'.join(v)}" for k, v in r["params"].items()) or "(no params)"
+            print(f"    {r['action']}  {vals}   [rule {r['name']}]")
     raw = info["raw"]
     print(f"\nfree-form (--raw) commands: {'enabled, run as ' + (raw['run_as'] or 'broker user') if raw['enabled'] else 'disabled'}")
     if raw["enabled"] and raw["allowed_executables"]:
@@ -147,7 +153,10 @@ def cmd_run(args) -> int:
     if args.detach:
         print(view["id"])
         return 0
-    say("waiting for approval in Discord...")
+    if view.get("preapproved"):
+        say(f"pre-approved by rule {view['preapproved']}; running without a decision")
+    else:
+        say("waiting for approval in Discord...")
     return finish(wait_for(args.url, args.token, view, args.max_wait))
 
 

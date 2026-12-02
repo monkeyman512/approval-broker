@@ -95,6 +95,38 @@ What the broker host needs from the network:
 - **Outbound:** HTTPS (443) to Discord, plus DNS. During install it also needs
   HTTPS to GitHub, PyPI and your OS package mirrors.
 
+## Pre-approval
+
+Some requests are safe enough that a Discord ping for each one is just noise: is a service running, how much
+disk is used. A `[[preapproved]]` rule in the config lets **exactly one action with exactly these parameter
+values** run without a decision:
+
+```toml
+[actions.service-status]
+argv = ["/usr/local/lib/helpers/service-status", "{host}", "{unit}"]
+preapprovable = true            # the action's own opt-in: rules can only name actions marked like this
+[actions.service-status.params.host]
+pattern = "^(web-01|db-01)$"
+[actions.service-status.params.unit]
+pattern = "^[a-z0-9.-]+\\.service$"
+
+[[preapproved]]
+name = "web-status"
+action = "service-status"
+params = {host = "web-01", unit = ["nginx.service", "php-fpm.service"]}   # exact values, every param
+announce = "silent"             # default: posted to the channel without a notification; "none" = audit log only
+```
+
+- A rule has to give exact values (a string, or a list of strings) for **every** parameter of the action, and
+  each value must match the action's own pattern. Anything else, such as another host, another unit, or the
+  same command as a free-form request, waits for a decision as usual.
+- Two opt-ins: the action must say `preapprovable = true`, and a rule must name it. Free-form commands and the
+  broker's own update action can never be pre-approved.
+- Every pre-approved run is in the audit log (`preapproved`, with the rule's name) and, unless
+  `announce = "none"`, posted silently in the channel. They have their own hourly limit
+  (`policy.max_preapproved_per_hour`, default 120) and never count as pending.
+- `request-elevated list` shows the rules, so the agent knows which requests run at once.
+
 ## Self-update
 
 The agent can also ask the broker to update itself (`self-update` action). The approver approves
@@ -125,7 +157,7 @@ See `docs/claude-usage.md` for text to put in the agent's instructions.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/v1/actions` | actions and policy summary |
+| GET | `/v1/actions` | actions, pre-approval rules and policy summary |
 | POST | `/v1/requests` | `{"action": "...", "params": {...}, "reason": "..."}` or `{"argv": [...], "reason": "..."}` |
 | GET | `/v1/requests/{id}?wait=N` | long-poll up to 55s for a status change |
 | GET | `/v1/updates/{id or latest}?wait=N` | self-update results (read-only) |
