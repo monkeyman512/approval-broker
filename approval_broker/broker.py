@@ -61,6 +61,7 @@ class Request:
     status: Status = Status.PENDING
     decided_by: int | None = None
     decided_at: float | None = None
+    preapproved_by: str = ""  # name of the [[preapproved]] rule that let it run without a decision
     result: executor.ExecResult | None = None
     note: str = ""
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -79,6 +80,7 @@ class Request:
             "cwd": self.plan.cwd,
             "timeout_seconds": self.plan.timeout_seconds,
             "fingerprint": self.plan.fingerprint,
+            "preapproved": self.preapproved_by or None,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "decided_at": self.decided_at,
@@ -92,6 +94,7 @@ class Request:
 class Notifier(Protocol):
     async def post(self, req: Request) -> None: ...
     async def update(self, req: Request) -> None: ...
+    # Optional: async def announce(self, req: Request) -> None  (a pre-approved run, without a notification)
 
 
 Runner = Callable[[CommandPlan, int], Awaitable[executor.ExecResult]]
@@ -115,6 +118,7 @@ class Broker:
         self.runner = runner
         self.requests: dict[str, Request] = {}
         self._recent: collections.deque[float] = collections.deque()
+        self._recent_pre: collections.deque[float] = collections.deque()
         self._tasks: set[asyncio.Task] = set()
 
     # ----- submission -------------------------------------------------
@@ -140,6 +144,9 @@ class Broker:
 
         now = self.clock()
         self.expire_due()
+        rule = next((r for r in self.cfg.preapproved if plan.kind == "action" and r.matches(plan.action, plan.params)), None)
+        if rule is not None:
+            return self._run_preapproved(plan, reason.strip(), client, now, rule)
         while self._recent and self._recent[0] < now - 3600:
             self._recent.popleft()
         if len(self._recent) >= self.cfg.policy.max_requests_per_hour:
@@ -165,6 +172,21 @@ class Broker:
             log.exception("failed to post request %s", req.id)
             self._finish(req, Status.ERROR, note=f"could not notify approver: {e}")
             raise Unavailable("could not deliver the request to the approver") from e
+        return req
+
+    def _run_preapproved(self, plan: CommandPlan, reason: str, client: str, now: float, rule) -> Request:
+        """Exactly this action with exactly these values was approved in advance, in the reviewed config."""
+        while self._recent_pre and self._recent_pre[0] < now - 3600:
+            self._recent_pre.popleft()
+        if len(self._recent_pre) >= self.cfg.policy.max_preapproved_per_hour:
+            raise RateLimited("too many pre-approved requests in the last hour")
+        self._recent_pre.append(now)
+        req = Request(id=secrets.token_hex(6), plan=plan, reason=reason, client=client, created_at=now,
+                      expires_at=now, status=Status.APPROVED, decided_at=now, preapproved_by=rule.name)
+        self.requests[req.id] = req
+        self.audit.write("submitted", request=req.view(), reason=req.reason, client=client)
+        self.audit.write("preapproved", request_id=req.id, rule=rule.name, fingerprint=plan.fingerprint)
+        self._spawn(self._execute(req))
         return req
 
     # ----- lookup -----------------------------------------------------
@@ -241,7 +263,12 @@ class Broker:
         if req.result:
             audit["result"] = req.result.__dict__
         self.audit.write("finished", **audit)
-        self._spawn(self._safe_update(req))
+        if req.preapproved_by:
+            rule = next((r for r in self.cfg.preapproved if r.name == req.preapproved_by), None)
+            if rule is not None and rule.announce == "silent" and getattr(self.notifier, "announce", None):
+                self._spawn(self._safe_announce(req))
+        else:
+            self._spawn(self._safe_update(req))
 
     def expire_due(self) -> None:
         now = self.clock()
@@ -256,6 +283,12 @@ class Broker:
         while True:
             self.expire_due()
             await asyncio.sleep(interval)
+
+    async def _safe_announce(self, req: Request) -> None:
+        try:
+            await self.notifier.announce(req)
+        except Exception:  # noqa: BLE001 - a lost announcement must never affect the request
+            log.exception("failed to announce pre-approved request %s", req.id)
 
     async def _safe_update(self, req: Request) -> None:
         try:

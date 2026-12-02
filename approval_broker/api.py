@@ -59,6 +59,10 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
             {
                 "actions": actions,
                 "raw": {"enabled": cfg.raw.enabled, "run_as": cfg.raw.run_as, "allowed_executables": list(cfg.raw.allowed_executables)},
+                "preapproved": [
+                    {"name": r.name, "action": r.action, "params": {k: sorted(v) for k, v in sorted(r.params.items())}}
+                    for r in cfg.preapproved
+                ],
                 "request_ttl_seconds": cfg.policy.request_ttl_seconds,
             }
         )

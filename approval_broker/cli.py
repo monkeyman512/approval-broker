@@ -154,6 +154,9 @@ def cmd_check_config(args) -> int:
         except RequestError as e:
             exe, problems = f"<{e}>", problems + 1
         print(f"  {a.name}: {' '.join((exe, *a.argv[1:]))}  [run_as={a.run_as or 'broker user'}, params: {params}]")
+    for r in cfg.preapproved:
+        vals = ", ".join(f"{k}={'|'.join(sorted(v))}" for k, v in sorted(r.params.items())) or "no params"
+        print(f"  pre-approved {r.name}: {r.action} ({vals}) [announce={r.announce}]")
     if problems:
         print(f"{problems} action(s) cannot run on this host", file=sys.stderr)
     return 1 if problems else 0
