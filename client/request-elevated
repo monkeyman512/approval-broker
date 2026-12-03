@@ -121,7 +121,7 @@ def finish(view: dict) -> int:
 def cmd_list(args) -> int:
     info = call(args.url, args.token, "GET", "/v1/actions")
     for a in info["actions"]:
-        print(f"{a['name']}: {a['description']}")
+        print(f"{a['name']}: {a['description']}" + ("   (only inside flows)" if a.get("flow_only") else ""))
         print(f"    argv: {json.dumps(a['argv'])}   run_as: {a['run_as'] or 'broker user'}")
         for name, p in a["params"].items():
             print(f"    -p {name}=VALUE   must match /{p['pattern']}/  {p['description']}")

@@ -111,8 +111,11 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
                 "target": a.target or None,
                 "flow_only": a.flow_only,
             }
+            # Without [callers] (caller "") and on loopback, list everything, flow_only actions included
+            # (marked): the self-updater's health check compares this list with every action in the config.
+            # Asking for a flow_only action on its own is refused either way.
             for a in cfg.actions.values()
-            if caller == LOCAL or (not a.flow_only and visible(caller, a.callers))
+            if caller in ("", LOCAL) or (not a.flow_only and visible(caller, a.callers))
         ]
         flows = [
             {
