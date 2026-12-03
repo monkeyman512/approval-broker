@@ -25,6 +25,7 @@ description = "Is a service running?"
 argv = ["echo", "status", "{guest}", "{unit}"]
 timeout_seconds = 5
 preapprovable = true
+revert = "none"
 [actions.status.params.guest]
 pattern = "^[a-z0-9-]+$"
 [actions.status.params.unit]
@@ -86,6 +87,7 @@ class ConfigTests(unittest.TestCase):
             [actions.self-update]
             argv = ["/opt/approval-broker/current/venv/bin/approval-broker-update", "request", "{tag}"]
             preapprovable = true
+            revert = "none"
             [actions.self-update.params.tag]
             pattern = "^v[0-9.]+$"
         """)

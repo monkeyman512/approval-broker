@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
 import logging
+import os
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -18,7 +20,8 @@ from typing import Awaitable, Callable, Protocol
 from . import executor
 from .audit import AuditLog
 from .commands import CommandPlan, RequestError, plan_action, plan_raw
-from .config import Config
+from .config import PLACEHOLDER_RE, Config
+from .flows import FlowPlan, StepPlan, plan_flow
 from .totp import TotpGuard
 
 log = logging.getLogger(__name__)
@@ -33,9 +36,10 @@ class Status(str, Enum):
     DENIED = "denied"
     EXPIRED = "expired"
     ERROR = "error"
+    ABORTED = "aborted"  # flows only: stopped by the approver; its failure path ran
 
 
-TERMINAL = {Status.SUCCEEDED, Status.FAILED, Status.DENIED, Status.EXPIRED, Status.ERROR}
+TERMINAL = {Status.SUCCEEDED, Status.FAILED, Status.DENIED, Status.EXPIRED, Status.ERROR, Status.ABORTED}
 
 
 class RateLimited(Exception):
@@ -44,6 +48,10 @@ class RateLimited(Exception):
 
 class Unavailable(Exception):
     pass
+
+
+class Forbidden(Exception):
+    """The caller may not use this action or flow; refused before anyone is asked."""
 
 
 class DecisionError(Exception):
@@ -62,6 +70,7 @@ class Request:
     decided_by: int | None = None
     decided_at: float | None = None
     preapproved_by: str = ""  # name of the [[preapproved]] rule that let it run without a decision
+    caller: str = ""  # the [callers] name it came from ("" without a caller model)
     result: executor.ExecResult | None = None
     note: str = ""
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -81,6 +90,7 @@ class Request:
             "timeout_seconds": self.plan.timeout_seconds,
             "fingerprint": self.plan.fingerprint,
             "preapproved": self.preapproved_by or None,
+            "caller": self.caller or None,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "decided_at": self.decided_at,
@@ -91,10 +101,67 @@ class Request:
         return out
 
 
+STEP_WAITING, STEP_RUNNING, STEP_OK, STEP_UNCHANGED, STEP_FAILED, STEP_SKIPPED = (
+    "waiting", "running", "succeeded", "unchanged", "failed", "skipped")
+
+
+def _result_view(result: executor.ExecResult | None) -> dict | None:
+    return result.__dict__.copy() if result else None
+
+
+@dataclass
+class FlowRun:
+    id: str
+    plan: FlowPlan
+    reason: str
+    client: str
+    caller: str
+    created_at: float
+    expires_at: float
+    status: Status = Status.PENDING
+    decided_by: int | None = None
+    decided_at: float | None = None
+    preapproved_by: str = ""
+    steps: dict[str, dict] = field(default_factory=dict)  # step id -> {"status", "result"}
+    failure_steps: list[dict] = field(default_factory=list)  # failure-path steps that ran, in order
+    current: str = ""
+    failed_step: str = ""
+    abort_requested_by: int | None = None
+    note: str = ""
+    done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    notify_ref: object = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        for s in self.plan.steps:
+            self.steps.setdefault(s.id, {"status": STEP_WAITING, "result": None})
+
+    def view(self) -> dict:
+        return {
+            "id": self.id,
+            "kind": "flow",
+            "status": self.status.value,
+            **self.plan.view(),
+            "step_status": [{"id": s.id, "status": self.steps[s.id]["status"], "result": _result_view(self.steps[s.id]["result"])}
+                            for s in self.plan.steps],
+            "failure_status": [{"id": f["id"], "summary": f["summary"], "status": f["status"],
+                                "result": _result_view(f["result"])} for f in self.failure_steps],
+            "current": self.current or None,
+            "failed_step": self.failed_step or None,
+            "preapproved": self.preapproved_by or None,
+            "caller": self.caller or None,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "decided_at": self.decided_at,
+            "abort_requested": self.abort_requested_by is not None,
+            "note": self.note,
+        }
+
+
 class Notifier(Protocol):
     async def post(self, req: Request) -> None: ...
     async def update(self, req: Request) -> None: ...
     # Optional: async def announce(self, req: Request) -> None  (a pre-approved run, without a notification)
+    # Flows: async def post_flow(run), update_flow(run), announce_flow(run); async def notice(text)
 
 
 Runner = Callable[[CommandPlan, int], Awaitable[executor.ExecResult]]
@@ -117,6 +184,7 @@ class Broker:
         self.clock = clock
         self.runner = runner
         self.requests: dict[str, Request] = {}
+        self.flows: dict[str, FlowRun] = {}
         self._recent: collections.deque[float] = collections.deque()
         self._recent_pre: collections.deque[float] = collections.deque()
         self._tasks: set[asyncio.Task] = set()
@@ -134,38 +202,92 @@ class Broker:
             return plan_action(self.cfg, body["action"], body.get("params") or {})
         return plan_raw(self.cfg, body["argv"])
 
-    async def submit(self, body: dict, client: str) -> Request:
+    def _reason(self, body) -> str:
         reason = body.get("reason") if isinstance(body, dict) else None
         if not isinstance(reason, str) or not reason.strip():
             raise RequestError("a non-empty 'reason' is required")
         if len(reason) > self.cfg.policy.max_reason_chars:
             raise RequestError(f"reason is longer than {self.cfg.policy.max_reason_chars} characters")
-        plan = self._plan(body)
+        return reason.strip()
 
-        now = self.clock()
-        self.expire_due()
-        rule = next((r for r in self.cfg.preapproved if plan.kind == "action" and r.matches(plan.action, plan.params)), None)
-        if rule is not None:
-            return self._run_preapproved(plan, reason.strip(), client, now, rule)
+    def _check_caller(self, plan: CommandPlan, caller: str) -> None:
+        if plan.kind == "raw":
+            allowed = self.cfg.raw.callers
+        else:
+            spec = self.cfg.actions[plan.action]
+            if spec.flow_only:
+                raise Forbidden(f"{plan.action} only runs as a step of a flow")
+            allowed = spec.callers
+        if not self.cfg.may_use(caller, allowed):
+            raise Forbidden(f"caller {caller or '(none)'} may not use {plan.action or 'free-form commands'}")
+
+    def active_flow(self) -> FlowRun | None:
+        """The flow that is waiting, approved or running (one at a time)."""
+        return next((f for f in self.flows.values() if f.status not in TERMINAL), None)
+
+    def _lock_conflict(self, plan: CommandPlan) -> str:
+        """Why this request can't run now because a flow holds its target ("" if it can)."""
+        if plan.kind != "action":
+            return ""
+        spec = self.cfg.actions[plan.action]
+        flow = self.active_flow()
+        if flow is None or flow.status is Status.PENDING:
+            return ""
+        if spec.is_updater:
+            return f"flow {flow.id} ({flow.plan.flow}) is {flow.status.value}; finish or abort it before updating the broker"
+        target = PLACEHOLDER_RE.sub(lambda m: plan.params[m.group(1)], spec.target)
+        if target and target in flow.plan.targets and spec.revert.resolve(plan.params).kind != "none":
+            return f"{target} is locked by flow {flow.id} ({flow.plan.flow}) until it finishes"
+        return ""
+
+    def _count(self, now: float) -> None:
         while self._recent and self._recent[0] < now - 3600:
             self._recent.popleft()
         if len(self._recent) >= self.cfg.policy.max_requests_per_hour:
             raise RateLimited("too many requests in the last hour")
-        pending = sum(1 for r in self.requests.values() if r.status is Status.PENDING)
+        pending = sum(1 for r in [*self.requests.values(), *self.flows.values()] if r.status is Status.PENDING)
         if pending >= self.cfg.policy.max_pending:
             raise RateLimited(f"{pending} requests are already waiting for a decision")
         self._recent.append(now)
 
+    def _count_preapproved(self, now: float) -> None:
+        while self._recent_pre and self._recent_pre[0] < now - 3600:
+            self._recent_pre.popleft()
+        if len(self._recent_pre) >= self.cfg.policy.max_preapproved_per_hour:
+            raise RateLimited("too many pre-approved requests in the last hour")
+        self._recent_pre.append(now)
+
+    async def submit(self, body: dict, client: str, caller: str = "") -> Request:
+        reason = self._reason(body)
+        plan = self._plan(body)
+        try:
+            self._check_caller(plan, caller)
+        except Forbidden as e:
+            self.audit.write("refused_caller", client=client, caller=caller, action=plan.action or "raw", error=str(e))
+            raise
+        conflict = self._lock_conflict(plan)
+        if conflict:
+            raise RequestError(conflict)
+
+        now = self.clock()
+        self.expire_due()
+        rule = next((r for r in self.cfg.preapproved
+                     if plan.kind == "action" and r.matches(plan.action, plan.params, "action", caller)), None)
+        if rule is not None:
+            return self._run_preapproved(plan, reason, client, now, rule, caller)
+        self._count(now)
+
         req = Request(
             id=secrets.token_hex(6),
             plan=plan,
-            reason=reason.strip(),
+            reason=reason,
             client=client,
             created_at=now,
             expires_at=now + self.cfg.policy.request_ttl_seconds,
+            caller=caller,
         )
         self.requests[req.id] = req
-        self.audit.write("submitted", request=req.view(), reason=req.reason, client=client)
+        self.audit.write("submitted", request=req.view(), reason=req.reason, client=client, caller=caller)
         try:
             await self.notifier.post(req)
         except Exception as e:  # noqa: BLE001 - any notifier failure means nobody can approve
@@ -174,17 +296,13 @@ class Broker:
             raise Unavailable("could not deliver the request to the approver") from e
         return req
 
-    def _run_preapproved(self, plan: CommandPlan, reason: str, client: str, now: float, rule) -> Request:
+    def _run_preapproved(self, plan: CommandPlan, reason: str, client: str, now: float, rule, caller: str = "") -> Request:
         """Exactly this action with exactly these values was approved in advance, in the reviewed config."""
-        while self._recent_pre and self._recent_pre[0] < now - 3600:
-            self._recent_pre.popleft()
-        if len(self._recent_pre) >= self.cfg.policy.max_preapproved_per_hour:
-            raise RateLimited("too many pre-approved requests in the last hour")
-        self._recent_pre.append(now)
+        self._count_preapproved(now)
         req = Request(id=secrets.token_hex(6), plan=plan, reason=reason, client=client, created_at=now,
-                      expires_at=now, status=Status.APPROVED, decided_at=now, preapproved_by=rule.name)
+                      expires_at=now, status=Status.APPROVED, decided_at=now, preapproved_by=rule.name, caller=caller)
         self.requests[req.id] = req
-        self.audit.write("submitted", request=req.view(), reason=req.reason, client=client)
+        self.audit.write("submitted", request=req.view(), reason=req.reason, client=client, caller=caller)
         self.audit.write("preapproved", request_id=req.id, rule=rule.name, fingerprint=plan.fingerprint)
         self._spawn(self._execute(req))
         return req
@@ -222,6 +340,9 @@ class Broker:
 
     def approve(self, request_id: str, user_id: int, code: str) -> str:
         req = self._decidable(request_id, user_id)
+        conflict = self._lock_conflict(req.plan)  # a flow may have started since it was asked for
+        if conflict:
+            raise DecisionError(f"can't run now: {conflict}")
         result = self.guard.verify(code)
         if not result.ok:
             self.audit.write("totp_rejected", request_id=req.id, user_id=user_id, reason=result.reason)
@@ -275,9 +396,14 @@ class Broker:
         for req in self.requests.values():
             if req.status is Status.PENDING and now >= req.expires_at:
                 self._finish(req, Status.EXPIRED, note="no decision before the request expired")
+        for run in self.flows.values():
+            if run.status is Status.PENDING and now >= run.expires_at:
+                self._finish_flow(run, Status.EXPIRED, note="no decision before the request expired")
         # Forget finished requests after a day so memory stays bounded.
         for rid in [r.id for r in self.requests.values() if r.status in TERMINAL and now - r.created_at > 86400]:
             del self.requests[rid]
+        for fid in [f.id for f in self.flows.values() if f.status in TERMINAL and now - f.created_at > 86400]:
+            del self.flows[fid]
 
     async def expire_loop(self, interval: float = 5.0) -> None:
         while True:
@@ -295,6 +421,291 @@ class Broker:
             await self.notifier.update(req)
         except Exception:  # noqa: BLE001
             log.exception("failed to update notification for %s", req.id)
+
+    # ----- flows ------------------------------------------------------
+
+    async def submit_flow(self, body: dict, client: str, caller: str = "") -> FlowRun:
+        reason = self._reason(body)
+        name = body.get("flow")
+        if not isinstance(name, str):
+            raise RequestError("flow must be a string")
+        flow = self.cfg.flows.get(name)
+        if flow is None:
+            raise RequestError(f"unknown flow {name!r}")
+        if not self.cfg.may_use(caller, flow.callers):
+            self.audit.write("refused_caller", client=client, caller=caller, flow=name)
+            raise Forbidden(f"caller {caller or '(none)'} may not use flow {name}")
+        plan = plan_flow(self.cfg, name, body.get("params") or {})
+        now = self.clock()
+        self.expire_due()
+        active = self.active_flow()
+        if active is not None:
+            raise RateLimited(f"one flow at a time: {active.id} ({active.plan.flow}) is {active.status.value}")
+        rule = next((r for r in self.cfg.preapproved if r.matches(name, plan.params, "flow", caller)), None)
+        if rule is not None:
+            self._count_preapproved(now)
+            run = FlowRun(secrets.token_hex(6), plan, reason, client, caller, now, now, status=Status.APPROVED,
+                          decided_at=now, preapproved_by=rule.name)
+            self.flows[run.id] = run
+            self.audit.write("flow_submitted", flow=run.view(), reason=reason, client=client, caller=caller)
+            self.audit.write("preapproved", flow_id=run.id, rule=rule.name, fingerprint=plan.fingerprint)
+            self._spawn(self._execute_flow(run))
+            return run
+        self._count(now)
+        run = FlowRun(secrets.token_hex(6), plan, reason, client, caller, now, now + self.cfg.policy.request_ttl_seconds)
+        self.flows[run.id] = run
+        self.audit.write("flow_submitted", flow=run.view(), reason=reason, client=client, caller=caller)
+        try:
+            await self.notifier.post_flow(run)
+        except Exception as e:  # noqa: BLE001 - nobody can approve it
+            log.exception("failed to post flow %s", run.id)
+            self._finish_flow(run, Status.ERROR, note=f"could not notify approver: {e}")
+            raise Unavailable("could not deliver the request to the approver") from e
+        return run
+
+    def get_flow(self, flow_id: str) -> FlowRun | None:
+        self.expire_due()
+        return self.flows.get(flow_id)
+
+    async def wait_flow(self, flow_id: str, timeout: float) -> FlowRun | None:
+        """Returns when the flow finishes, changes step, or the timeout passes (long poll)."""
+        run = self.get_flow(flow_id)
+        if run is None or run.status in TERMINAL or timeout <= 0:
+            return run
+        before = (run.status, run.current, len(run.failure_steps))
+        deadline = self.clock() + timeout
+        while self.clock() < deadline and (run.status, run.current, len(run.failure_steps)) == before \
+                and run.status not in TERMINAL:
+            try:
+                await asyncio.wait_for(run.done.wait(), min(1.0, max(0.0, deadline - self.clock())))
+            except asyncio.TimeoutError:
+                pass
+            self.expire_due()
+        return run
+
+    def _flow_decidable(self, flow_id: str, user_id: int) -> FlowRun:
+        if user_id not in self.cfg.approver_user_ids:
+            self.audit.write("unauthorized_decision", flow_id=flow_id, user_id=user_id)
+            raise DecisionError("you are not an approver for this broker")
+        self.expire_due()
+        run = self.flows.get(flow_id)
+        if run is None:
+            raise DecisionError("unknown flow (the broker may have restarted)")
+        if run.status is not Status.PENDING:
+            raise DecisionError(f"flow is already {run.status.value}")
+        return run
+
+    def approve_flow(self, flow_id: str, user_id: int, code: str) -> str:
+        run = self._flow_decidable(flow_id, user_id)
+        result = self.guard.verify(code)
+        if not result.ok:
+            self.audit.write("totp_rejected", flow_id=run.id, user_id=user_id, reason=result.reason)
+            raise DecisionError(f"not approved: {result.reason}")
+        run.status = Status.APPROVED
+        run.decided_by = user_id
+        run.decided_at = self.clock()
+        self.audit.write("flow_approved", flow_id=run.id, user_id=user_id, fingerprint=run.plan.fingerprint)
+        self._journal(run)
+        self._spawn(self._execute_flow(run))
+        return f"Approved flow `{run.id}`; running now."
+
+    def deny_flow(self, flow_id: str, user_id: int) -> str:
+        run = self._flow_decidable(flow_id, user_id)
+        run.decided_by = user_id
+        run.decided_at = self.clock()
+        self._finish_flow(run, Status.DENIED, note="denied by approver")
+        return f"Denied flow `{run.id}`."
+
+    def abort_flow(self, flow_id: str, user_id: int) -> str:
+        """Stop after the running step (killing a step midway, an apt run say, is worse), then take the
+        failure path. Needs no code: stopping should always be easier than starting."""
+        if user_id not in self.cfg.approver_user_ids:
+            self.audit.write("unauthorized_decision", flow_id=flow_id, user_id=user_id)
+            raise DecisionError("you are not an approver for this broker")
+        run = self.flows.get(flow_id)
+        if run is None:
+            raise DecisionError("unknown flow (the broker may have restarted)")
+        if run.status not in (Status.APPROVED, Status.RUNNING):
+            raise DecisionError(f"flow is {run.status.value}; nothing to abort")
+        if run.abort_requested_by is not None:
+            return f"Abort of `{run.id}` is already under way."
+        run.abort_requested_by = user_id
+        self.audit.write("flow_abort_requested", flow_id=run.id, user_id=user_id, step=run.current)
+        self._spawn(self._safe_flow_update(run))
+        return f"Aborting `{run.id}`: the running step finishes first, then the failure path runs."
+
+    def _step_ok(self, step: StepPlan, result: executor.ExecResult) -> bool:
+        return not result.error and result.exit_code is not None and (
+            result.exit_code in step.ok_exit or result.exit_code == step.unchanged_exit)
+
+    async def _run_step(self, run: FlowRun, step_id: str, plan: CommandPlan) -> executor.ExecResult:
+        try:
+            return await self.runner(plan, self.cfg.policy.output_limit_bytes)
+        except Exception as e:  # noqa: BLE001
+            log.exception("step %s of flow %s crashed", step_id, run.id)
+            return executor.ExecResult(None, "", "", False, 0.0, f"broker error: {e}")
+
+    async def _execute_flow(self, run: FlowRun) -> None:
+        run.status = Status.RUNNING
+        deadline = self.clock() + run.plan.timeout_seconds
+        changed: list[StepPlan] = []  # steps that succeeded and changed something, in order
+        stop = ""
+        for step in run.plan.steps:
+            if run.abort_requested_by is not None:
+                stop = "aborted by the approver"
+                break
+            if self.clock() >= deadline:
+                stop = f"the flow's time limit ({run.plan.timeout_seconds // 60} min) passed"
+                break
+            state = run.steps[step.id]
+            if step.when_step:
+                prior = run.steps[step.when_step]
+                code = prior["result"].exit_code if prior["result"] else None
+                if prior["status"] not in (STEP_OK, STEP_UNCHANGED) or code not in step.when_exit:
+                    state["status"] = STEP_SKIPPED
+                    self.audit.write("flow_step", flow_id=run.id, step=step.id, status=STEP_SKIPPED)
+                    continue
+            run.current = step.id
+            state["status"] = STEP_RUNNING
+            self._journal(run)
+            await self._safe_flow_update(run)
+            result = await self._run_step(run, step.id, step.plan)
+            state["result"] = result
+            if self._step_ok(step, result):
+                state["status"] = STEP_UNCHANGED if result.exit_code == step.unchanged_exit else STEP_OK
+                if state["status"] == STEP_OK:
+                    changed.append(step)
+            else:
+                state["status"] = STEP_FAILED
+                run.failed_step = step.id
+                stop = f"step {step.id} failed" + (f": {result.error}" if result.error else f" (exit {result.exit_code})")
+            self.audit.write("flow_step", flow_id=run.id, step=step.id, status=state["status"],
+                             fingerprint=step.plan.fingerprint, result=result.__dict__)
+            run.current = ""
+            if stop:
+                break
+        if not stop:
+            self._finish_flow(run, Status.SUCCEEDED)
+            return
+        aborted = run.abort_requested_by is not None and stop.startswith("aborted")
+        await self._failure_path(run, changed)
+        self._finish_flow(run, Status.ABORTED if aborted else Status.FAILED, note=stop)
+
+    async def _failure_path(self, run: FlowRun, changed: list[StepPlan]) -> None:
+        """Explicit on_failure steps in order, or the reverts of the steps that changed something, newest
+        first. Best effort: a failing failure step doesn't stop the others, except that reverting stops at a
+        step that can't be reverted."""
+        todo: list[tuple[str, str, CommandPlan | None, str]] = []  # (id, summary, plan, why not run)
+        if run.plan.revert_on_failure:
+            for step in reversed(changed):
+                kind = step.revert.kind
+                if kind in ("none", "transient"):
+                    continue
+                if kind == "inverse":
+                    todo.append((f"revert-{step.id}", f"revert {step.id}: {step.revert_plan.display}", step.revert_plan, ""))
+                    continue
+                todo.append((f"revert-{step.id}", f"revert {step.id}", None,
+                             f"{step.action} can't be reverted ({kind}); stopped reverting here"
+                             + ("; a restore point was taken earlier in this flow" if kind == "irreversible" else "")))
+                break
+        else:
+            todo = [(s.id, s.summary(), s.plan, "") for s in run.plan.on_failure]
+        for sid, summary, plan, why_not in todo:
+            entry = {"id": sid, "summary": summary, "status": STEP_RUNNING, "result": None}
+            run.failure_steps.append(entry)
+            if plan is None:
+                entry["status"] = STEP_SKIPPED
+                entry["note"] = why_not
+                self.audit.write("flow_failure_step", flow_id=run.id, step=sid, status=STEP_SKIPPED, note=why_not)
+                break
+            run.current = sid
+            self._journal(run)
+            await self._safe_flow_update(run)
+            result = await self._run_step(run, sid, plan)
+            entry["result"] = result
+            entry["status"] = STEP_OK if not result.error and result.exit_code == 0 else STEP_FAILED
+            self.audit.write("flow_failure_step", flow_id=run.id, step=sid, status=entry["status"],
+                             fingerprint=plan.fingerprint, result=result.__dict__)
+            run.current = ""
+
+    def _finish_flow(self, run: FlowRun, status: Status, note: str = "") -> None:
+        run.status = status
+        if note:
+            run.note = note
+        run.current = ""
+        run.done.set()
+        self.audit.write("flow_finished", flow_id=run.id, status=status.value, note=run.note,
+                         failed_step=run.failed_step or None)
+        self._unjournal(run)
+        if run.preapproved_by:
+            rule = next((r for r in self.cfg.preapproved if r.name == run.preapproved_by), None)
+            if rule is not None and rule.announce == "silent" and getattr(self.notifier, "announce_flow", None):
+                self._spawn(self._safe_call(self.notifier.announce_flow, run))
+        else:
+            self._spawn(self._safe_flow_update(run))
+
+    # A small journal so a crash or restart mid-flow is reported, never silently forgotten. Nothing is
+    # resumed: running the rest, or the failure path, is a new decision.
+
+    def _journal_path(self, run_id: str):
+        return self.cfg.state_dir / "flows" / f"{run_id}.json"
+
+    def _journal(self, run: FlowRun) -> None:
+        if run.preapproved_by:
+            return  # read-only steps only: nothing to report after a crash
+        try:
+            path = self._journal_path(run.id)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            data = {"id": run.id, "flow": run.plan.flow, "params": run.plan.params, "status": run.status.value,
+                    "current": run.current, "steps": {k: v["status"] for k, v in run.steps.items()},
+                    "failure_steps": [{"id": f["id"], "status": f["status"]} for f in run.failure_steps],
+                    "revert_on_failure": run.plan.revert_on_failure,
+                    "on_failure": [s.summary() for s in run.plan.on_failure]}
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, path)
+        except OSError:
+            log.exception("could not journal flow %s", run.id)
+
+    def _unjournal(self, run: FlowRun) -> None:
+        try:
+            self._journal_path(run.id).unlink(missing_ok=True)
+        except OSError:
+            log.exception("could not remove the journal of flow %s", run.id)
+
+    def recover_interrupted(self) -> list[str]:
+        """At startup: flows that were running when the broker stopped. Returns a report line for each."""
+        reports = []
+        for path in sorted((self.cfg.state_dir / "flows").glob("*.json")):
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                data = {"id": path.stem}
+            done = [k for k, v in (data.get("steps") or {}).items() if v in (STEP_OK, STEP_UNCHANGED)]
+            pending = [k for k, v in (data.get("steps") or {}).items() if v in (STEP_WAITING, STEP_RUNNING)]
+            failure = "revert the completed steps" if data.get("revert_on_failure") else (
+                "; ".join(data.get("on_failure") or []) or "none")
+            report = (f"Flow {data.get('id')} ({data.get('flow', '?')} {data.get('params', {})}) was interrupted when "
+                      f"the broker stopped, during step {data.get('current') or '?'}. Finished: {', '.join(done) or 'none'}. "
+                      f"Not finished: {', '.join(pending) or 'none'}. Its failure path ({failure}) did not run; "
+                      "nothing is resumed automatically.")
+            self.audit.write("flow_interrupted", flow_id=data.get("id"), journal=data)
+            reports.append(report)
+            try:
+                path.unlink()
+            except OSError:
+                log.exception("could not remove %s", path)
+        return reports
+
+    async def _safe_flow_update(self, run: FlowRun) -> None:
+        if getattr(self.notifier, "update_flow", None) and not run.preapproved_by:
+            await self._safe_call(self.notifier.update_flow, run)
+
+    async def _safe_call(self, fn, *args) -> None:
+        try:
+            await fn(*args)
+        except Exception:  # noqa: BLE001 - notifications never affect what runs
+            log.exception("notification failed")
 
     def _spawn(self, coro) -> None:
         try:

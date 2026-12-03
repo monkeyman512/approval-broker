@@ -1,4 +1,4 @@
-"""Command line: serve, gen-totp, test-totp, check-config."""
+"""Command line: serve, gen-totp, test-totp, check-config, gen-caller-token."""
 
 from __future__ import annotations
 
@@ -55,12 +55,19 @@ async def serve(cfg: Config) -> None:
     notifier = DiscordNotifier(cfg.secrets.discord_token, cfg.discord_channel_id)
     broker = Broker(cfg, guard, notifier, audit)
     await notifier.start(broker)
+    for report in broker.recover_interrupted():
+        log.warning("%s", report)
+        try:
+            await notifier.notice("⚠ " + report)
+        except Exception:  # noqa: BLE001 - the audit log has it either way
+            log.exception("could not post the interrupted-flow report")
 
-    runner = make_runner(create_app(broker, cfg.secrets.api_token))
+    runner = make_runner(create_app(broker, cfg.secrets.api_token, caller_tokens=cfg.secrets.caller_tokens))
     await runner.setup()
     await web.TCPSite(runner, cfg.listen_host, cfg.listen_port).start()
     expiry = asyncio.create_task(broker.expire_loop())
-    audit.write("started", user=getpass.getuser(), listen=f"{cfg.listen_host}:{cfg.listen_port}", actions=sorted(cfg.actions), raw=cfg.raw.enabled)
+    audit.write("started", user=getpass.getuser(), listen=f"{cfg.listen_host}:{cfg.listen_port}", actions=sorted(cfg.actions),
+                flows=sorted(cfg.flows), callers=sorted(cfg.callers), raw=cfg.raw.enabled)
     log.info("listening on %s:%s", cfg.listen_host, cfg.listen_port)
 
     stop = asyncio.Event()
@@ -75,6 +82,9 @@ async def serve(cfg: Config) -> None:
     for req in list(broker.requests.values()):
         if req.status is Status.PENDING:
             broker._finish(req, Status.ERROR, note="broker shut down before a decision")
+    for run in list(broker.flows.values()):
+        if run.status is Status.PENDING:
+            broker._finish_flow(run, Status.ERROR, note="broker shut down before a decision")
     # Give running commands a moment, then exit regardless.
     try:
         await asyncio.wait_for(broker.drain(), timeout=10)
@@ -93,6 +103,14 @@ def cmd_serve(args) -> int:
         check_not_writable_by_others(cfg.secrets_file)
         if cfg.discord_file:
             check_not_writable_by_others(cfg.discord_file)
+    assert cfg.secrets is not None
+    missing = [c.name for c in cfg.callers.values() if c.require_token and c.name not in cfg.secrets.caller_tokens]
+    if missing:
+        raise ConfigError(f"callers {missing} require a token but {cfg.secrets_file} has no caller_tokens entry "
+                          "for them (approval-broker gen-caller-token prints one)")
+    for c in cfg.callers.values():
+        if not c.require_token:
+            log.warning("caller %s is identified by its address only (require_token = false)", c.name)
     if os.getuid() == 0:
         log.warning("running as root; a dedicated user plus narrow sudoers rules is safer")
     asyncio.run(serve(cfg))
@@ -154,12 +172,46 @@ def cmd_check_config(args) -> int:
         except RequestError as e:
             exe, problems = f"<{e}>", problems + 1
         print(f"  {a.name}: {' '.join((exe, *a.argv[1:]))}  [run_as={a.run_as or 'broker user'}, params: {params}]")
+        extras = [f"revert: {a.revert.describe()}"]
+        if a.target:
+            extras.append(f"target {a.target}" + (" (restore point)" if a.restore_point else ""))
+        if a.flow_only:
+            extras.append("flow only")
+        elif a.callers is not None:
+            extras.append(f"callers: {', '.join(a.callers) or 'none'}")
+        print(f"      {'; '.join(extras)}")
+    for f in cfg.flows.values():
+        params = ", ".join(f"{p.name}~/{p.pattern.pattern}/" for p in f.params.values()) or "none"
+        who = "" if f.callers is None else f"; callers: {', '.join(f.callers) or 'none'}"
+        print(f"  flow {f.name}: params {params}; {f.timeout_seconds // 60} min{who}")
+        for s in f.steps:
+            cond = f"  (if {s.when_step} exits {'/'.join(map(str, s.when_exit))})" if s.when_step else ""
+            print(f"      {s.id}: {s.action} {' '.join(f'{k}={v}' for k, v in s.params.items())}{cond}")
+        print("      on failure: " + ("revert the completed steps" if f.revert_on_failure else
+                                       "; ".join(f"{s.action} {' '.join(f'{k}={v}' for k, v in s.params.items())}"
+                                                 for s in f.on_failure) or "stop"))
+    for c in cfg.callers.values():
+        print(f"  caller {c.name}: {', '.join(c.addresses)}" + ("" if c.require_token else "  (address only, no token)"))
     for r in cfg.preapproved:
         vals = ", ".join(f"{k}={'|'.join(sorted(v))}" for k, v in sorted(r.params.items())) or "no params"
-        print(f"  pre-approved {r.name}: {r.action} ({vals}) [announce={r.announce}]")
+        who = "" if r.callers is None else f", callers={'|'.join(r.callers)}"
+        print(f"  pre-approved {r.name}: {r.kind} {r.action} ({vals}) [announce={r.announce}{who}]")
     if problems:
         print(f"{problems} action(s) cannot run on this host", file=sys.stderr)
     return 1 if problems else 0
+
+
+def cmd_gen_caller_token(args) -> int:
+    """A new token for one caller: the token goes to the caller, only its hash to the secrets file."""
+    import hashlib
+    import secrets as pysecrets
+
+    token = pysecrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    print(f"Token for caller {args.name} (give it to that host only; it isn't stored here):\n\n  {token}\n")
+    print("Add this line under [caller_tokens] in the broker's secrets file, then restart the broker:\n")
+    print(f'  {args.name} = "sha256:{digest}"')
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -180,6 +232,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--current-release", help=f"resolve executables under {CURRENT}/ in this release directory instead")
     p.set_defaults(func=cmd_check_config)
+    p = sub.add_parser("gen-caller-token", help="generate a token for one caller (prints the secrets line)")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_gen_caller_token)
     args = parser.parse_args(argv)
     try:
         return args.func(args)

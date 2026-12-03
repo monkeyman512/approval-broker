@@ -107,6 +107,22 @@ class UpdateApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("running", err)
         self.assertIn("[OK]", out)
 
+    async def test_wait_retries_an_update_that_isnt_visible_yet(self):
+        """Right after the self-update request runs, the updater may not have written the update's first
+        result: the client used to stop with 'no such update' (2026-12-02)."""
+
+        async def appear_later():
+            await asyncio.sleep(1)
+            self.write_result("succeeded")
+
+        task = asyncio.create_task(appear_later())
+        rc, out, err = await self.client("update-status", UID, "--wait")
+        await task
+        self.assertEqual(rc, 0, err)
+        self.assertIn("[OK]", out)
+        rc, _, err = await self.client("update-status", "u-20261129T120000-ffffff")  # without --wait: no retry
+        self.assertEqual(rc, 65, err)
+
     async def test_wait_survives_the_broker_restarting(self):
         """The update restarts the broker; the client keeps retrying instead of failing."""
         self.write_result("succeeded")

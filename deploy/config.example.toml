@@ -61,9 +61,20 @@ cwd = "/"
 timeout_seconds = 120
 allowed_executables = []       # e.g. ["/usr/bin/systemctl", "/usr/bin/apt-get"]; empty = any
 
+# ---- Callers (optional; README: "Callers") ---------------------------------
+# Without [callers], any client that reaches the port (plus api_token, if set)
+# may use everything. With it, each agent host is named and each action, flow
+# and pre-approval rule says who may use it (default: policy.default_callers).
+# [callers.agent-a]
+# addresses = ["192.0.2.10"]
+# require_token = true          # its token's hash goes in secrets.toml [caller_tokens]
+# ...and under [policy]: default_callers = ["agent-a"]
+
 # ---- Actions -------------------------------------------------------------
 # argv is run directly (no shell). "{name}" placeholders are filled from
 # request params, and every param must fully match its regex.
+# revert (required) says what undoes the action: "none" (read-only),
+# "transient", "irreversible", "own", or an inverse {action, params}.
 
 # Harmless end-to-end test of request -> Discord -> TOTP -> run -> result.
 # Runs as the unprivileged broker user and prints the broker host's name.
@@ -71,21 +82,33 @@ allowed_executables = []       # e.g. ["/usr/bin/systemctl", "/usr/bin/apt-get"]
 description = "Test the approval flow: prints the broker host's name"
 argv = ["uname", "-n"]
 timeout_seconds = 10
+revert = "none"
 
 [actions.restart-service]
 description = "Restart an allowed systemd service on this host"
 argv = ["systemctl", "restart", "{service}"]
 run_as = "root"
 timeout_seconds = 60
+revert = "transient"
 [actions.restart-service.params.service]
+pattern = "^(nginx|postgresql)\\.service$"
+description = "service unit name"
+
+[actions.service-status]
+description = "Is an allowed service running? (read-only)"
+argv = ["systemctl", "is-active", "{service}"]
+timeout_seconds = 10
+revert = "none"
+# preapprovable = true          # only read-only (revert = "none") actions can be
+[actions.service-status.params.service]
 pattern = "^(nginx|postgresql)\\.service$"
 description = "service unit name"
 
 # Pre-approval (README: "Pre-approval"): this exact request runs without a decision. The action must
 # also say preapprovable = true; uncomment both to use it.
 # [[preapproved]]
-# name = "nginx-restart"
-# action = "restart-service"
+# name = "nginx-status"
+# action = "service-status"
 # params = {service = "nginx.service"}
 # announce = "silent"
 
@@ -94,6 +117,7 @@ description = "Install pending package updates on this host"
 argv = ["apt-get", "-y", "upgrade"]
 run_as = "root"
 timeout_seconds = 900
+revert = "irreversible"
 
 # Example of the broker holding a credential Claude never sees: an SSH key
 # owned by the broker user, restricted on the target with a forced command.
@@ -101,6 +125,7 @@ timeout_seconds = 900
 # description = "Restart an application on another server"
 # argv = ["ssh", "-i", "/etc/approval-broker/keys/deploy", "deploy@<target-host>", "restart-app", "{app}"]
 # timeout_seconds = 300
+# revert = "transient"
 # [actions.redeploy-app.params.app]
 # pattern = "^[a-z0-9_-]{1,40}$"
 
@@ -111,9 +136,24 @@ timeout_seconds = 900
 description = "Update the broker to a release tag and config commit; health-checked, rolls back on failure"
 argv = ["/opt/approval-broker/current/venv/bin/approval-broker-update", "request", "{tag}", "{config}"]
 timeout_seconds = 30
+revert = "own"                  # the updater rolls back by itself
 [actions.self-update.params.tag]
 pattern = "^v[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$"
 description = "release tag"
 [actions.self-update.params.config]
 pattern = "^[0-9a-f]{40}$"
 description = "full SHA of the config commit (a merge commit on main)"
+
+# ---- Flows (README: "Flows") -----------------------------------------------
+# One approval for a reviewed sequence of the actions above. An irreversible
+# step needs an earlier restore point for its target, or irreversible_ok.
+# [flows.restart-and-check]
+# description = "Restart nginx, then check it's running"
+# [[flows.restart-and-check.steps]]
+# id = "restart"
+# action = "restart-service"
+# params = {service = "nginx.service"}
+# [[flows.restart-and-check.steps]]
+# id = "check"
+# action = "service-status"
+# params = {service = "nginx.service"}

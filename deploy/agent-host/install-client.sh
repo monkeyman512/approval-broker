@@ -2,11 +2,13 @@
 # Set up a Claude Code host to use the broker. Run as root on the agent host,
 # from a copy of the repo that the agent's user cannot write (e.g. under /root):
 #
-#   install-client.sh --url http://<broker-hostname>:8787 --agent-user <user>
+#   install-client.sh --url http://<broker-hostname>:8787 --agent-user <user> [--token-file <file>]
 #
 # It installs the client, then edits Claude Code's managed settings:
 #   - sandbox.network.allowedDomains += <broker-hostname>
 #   - env.APPROVAL_BROKER_URL = <url>
+#   - env.APPROVAL_BROKER_TOKEN = this host's caller token, with --token-file
+#     (the file holds the token `approval-broker gen-caller-token` printed)
 # and appends the usage rules to the managed CLAUDE.md. Each file is backed up
 # first. If configuration management owns these files, make the change there too.
 #
@@ -14,15 +16,21 @@
 # broker a hostname rather than an IP address.
 set -euo pipefail
 
-usage() { sed -n '2,14p' "$0" >&2; exit 2; }
-URL=""; AGENT_USER=""
+usage() { sed -n '2,16p' "$0" >&2; exit 2; }
+URL=""; AGENT_USER=""; TOKEN_FILE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --url) URL="${2:?}"; shift 2 ;;
         --agent-user) AGENT_USER="${2:?}"; shift 2 ;;
+        --token-file) TOKEN_FILE="${2:?}"; shift 2 ;;   # this host's caller token (v0.4 [callers])
         *) usage ;;
     esac
 done
+TOKEN=""
+if [ -n "$TOKEN_FILE" ]; then
+    TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+    [ -n "$TOKEN" ] || { echo "$TOKEN_FILE is empty" >&2; exit 1; }
+fi
 [ -n "$URL" ] && [ -n "$AGENT_USER" ] || usage
 HOST="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$URL")"
 [ -n "$HOST" ] || { echo "cannot parse a hostname from $URL" >&2; exit 1; }
@@ -47,15 +55,18 @@ install -m 0755 -o root -g root "$HERE/client/request-elevated" /usr/local/bin/r
 
 echo "== Managed settings ($SETTINGS, backup .$STAMP)"
 cp -p "$SETTINGS" "$SETTINGS.$STAMP"
-python3 - "$SETTINGS" "$HOST" "$URL" <<'EOF'
+APPROVAL_BROKER_TOKEN_VALUE="$TOKEN" python3 - "$SETTINGS" "$HOST" "$URL" <<'EOF'
 import json, os, sys
 path, host, url = sys.argv[1:]
+token = os.environ.get("APPROVAL_BROKER_TOKEN_VALUE", "")
 with open(path) as f:
     data = json.load(f)
 domains = data.setdefault("sandbox", {}).setdefault("network", {}).setdefault("allowedDomains", [])
 if host not in domains:
     domains.append(host)
 data.setdefault("env", {})["APPROVAL_BROKER_URL"] = url
+if token:
+    data["env"]["APPROVAL_BROKER_TOKEN"] = token  # identifies this host to the broker; it can only ask
 tmp = path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
@@ -66,6 +77,8 @@ os.chown(tmp, st.st_uid, st.st_gid)
 os.replace(tmp, path)
 print("   allowedDomains:", domains)
 print("   APPROVAL_BROKER_URL:", url)
+if token:
+    print("   APPROVAL_BROKER_TOKEN: set (from the token file)")
 EOF
 
 echo "== Managed CLAUDE.md (backup .$STAMP)"
