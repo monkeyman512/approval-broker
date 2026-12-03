@@ -25,6 +25,7 @@ class ConfigTests(unittest.TestCase):
                 approver_user_ids = [1]
                 [actions.x]
                 argv = ["echo", "{a}"]
+                revert = "none"
                 [actions.x.params.a]
                 description = "no pattern"
             """)
@@ -37,6 +38,7 @@ class ConfigTests(unittest.TestCase):
                 approver_user_ids = [1]
                 [actions.x]
                 argv = ["echo", "{a}"]
+                revert = "none"
             """)
 
     def test_executable_cannot_be_param(self):
@@ -47,6 +49,7 @@ class ConfigTests(unittest.TestCase):
                 approver_user_ids = [1]
                 [actions.x]
                 argv = ["{a}"]
+                revert = "none"
                 [actions.x.params.a]
                 pattern = ".*"
             """)

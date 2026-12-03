@@ -1,20 +1,31 @@
 """HTTP API used by the request-elevated client.
 
 Nothing here can approve anything: approvals only come from Discord with a
-TOTP code. The optional bearer token only limits who can submit requests.
+TOTP code. Who may *ask* is decided here:
+
+- Without [callers] (as before v0.4): any client that reaches the port, with the
+  optional shared bearer token.
+- With [callers]: a request must come from a caller's address and, if it requires
+  one, carry that caller's own token. Each caller sees and may use only what the
+  config grants it. Loopback (the broker host itself) may only read the full
+  action list, which is what the self-updater's health check does.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
+import ipaddress
 import json
 
 from aiohttp import web
 
 from . import selfupdate
-from .broker import Broker, RateLimited, Unavailable
+from .broker import Broker, Forbidden, RateLimited, Unavailable
 from .commands import RequestError
+
+LOCAL = "@local"  # loopback: the full action list, nothing else
 
 MAX_WAIT_SECONDS = 55
 # On stop, wait this long for in-flight requests. Long-polls last up to MAX_WAIT_SECONDS, and
@@ -31,19 +42,63 @@ def make_runner(app: web.Application) -> web.AppRunner:
     return web.AppRunner(app, shutdown_timeout=SHUTDOWN_GRACE_SECONDS)
 
 
-def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Paths | None = None) -> web.Application:
+def _norm(address: str | None) -> str:
+    try:
+        ip = ipaddress.ip_address(address or "")
+    except ValueError:
+        return address or ""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return str(ip)
+
+
+def _is_loopback(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+
+def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Paths | None = None,
+               caller_tokens: dict[str, str] | None = None) -> web.Application:
     paths = update_paths or selfupdate.DEFAULT_PATHS
+    tokens = caller_tokens or {}
+    callers = broker.cfg.callers if broker is not None else {}
+    by_address = {a: c for c in callers.values() for a in c.addresses}
 
     @web.middleware
     async def auth(request: web.Request, handler):
-        if api_token:
-            header = request.headers.get("Authorization", "")
-            if not hmac.compare_digest(header.encode(), f"Bearer {api_token}".encode()):
+        header = request.headers.get("Authorization", "")
+        if not callers:
+            if api_token and not hmac.compare_digest(header.encode(), f"Bearer {api_token}".encode()):
                 return _error(401, "missing or wrong API token")
+            request["caller"] = ""
+            return await handler(request)
+        remote = _norm(request.remote)
+        caller = by_address.get(remote)
+        if caller is None:
+            if _is_loopback(remote) and request.method == "GET" and request.path == "/v1/actions":
+                request["caller"] = LOCAL
+                return await handler(request)
+            broker.audit.write("refused_caller", client=remote, path=request.path, error="unknown address")
+            return _error(403, f"{remote} isn't a known caller")
+        presented = header[len("Bearer "):] if header.startswith("Bearer ") else ""
+        expected = tokens.get(caller.name, "")
+        if presented or caller.require_token:
+            digest = hashlib.sha256(presented.encode()).hexdigest()
+            if not (presented and expected and hmac.compare_digest(digest, expected)):
+                broker.audit.write("refused_caller", client=remote, caller=caller.name, path=request.path,
+                                   error="missing or wrong token")
+                return _error(401, f"missing or wrong token for caller {caller.name}")
+        request["caller"] = caller.name
         return await handler(request)
+
+    def visible(caller: str, allowed) -> bool:
+        return caller == LOCAL or broker.cfg.may_use(caller, allowed)
 
     async def list_actions(request: web.Request) -> web.Response:
         cfg = broker.cfg
+        caller = request["caller"]
         actions = [
             {
                 "name": a.name,
@@ -52,20 +107,45 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
                 "params": {p.name: {"pattern": p.pattern.pattern, "description": p.description} for p in a.params.values()},
                 "run_as": a.run_as,
                 "timeout_seconds": a.timeout_seconds,
+                "revert": a.revert.describe(),
+                "target": a.target or None,
+                "flow_only": a.flow_only,
             }
             for a in cfg.actions.values()
+            if caller == LOCAL or (not a.flow_only and visible(caller, a.callers))
+        ]
+        flows = [
+            {
+                "name": f.name,
+                "description": f.description,
+                "params": {p.name: {"pattern": p.pattern.pattern, "description": p.description} for p in f.params.values()},
+                "steps": [{"id": s.id, "action": s.action, "params": s.params,
+                           "when": {"step": s.when_step, "exit": list(s.when_exit)} if s.when_step else None}
+                          for s in f.steps],
+                "on_failure": "revert" if f.revert_on_failure else [{"id": s.id, "action": s.action, "params": s.params}
+                                                                    for s in f.on_failure],
+                "timeout_seconds": f.timeout_seconds,
+            }
+            for f in cfg.flows.values() if visible(caller, f.callers)
         ]
         return web.json_response(
             {
+                "caller": None if caller in ("", LOCAL) else caller,
                 "actions": actions,
-                "raw": {"enabled": cfg.raw.enabled, "run_as": cfg.raw.run_as, "allowed_executables": list(cfg.raw.allowed_executables)},
+                "flows": flows,
+                "raw": {"enabled": cfg.raw.enabled and visible(caller, cfg.raw.callers), "run_as": cfg.raw.run_as,
+                        "allowed_executables": list(cfg.raw.allowed_executables)},
                 "preapproved": [
-                    {"name": r.name, "action": r.action, "params": {k: sorted(v) for k, v in sorted(r.params.items())}}
-                    for r in cfg.preapproved
+                    {"name": r.name, "kind": r.kind, "action": r.action,
+                     "params": {k: sorted(v) for k, v in sorted(r.params.items())}}
+                    for r in cfg.preapproved if visible(caller, r.callers)
                 ],
                 "request_ttl_seconds": cfg.policy.request_ttl_seconds,
             }
         )
+
+    def _submitter(request: web.Request) -> str:
+        return request["caller"]
 
     async def submit(request: web.Request) -> web.Response:
         try:
@@ -73,26 +153,69 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
         except (json.JSONDecodeError, UnicodeDecodeError):
             return _error(400, "body must be JSON")
         try:
-            req = await broker.submit(body, client=request.remote or "unknown")
+            req = await broker.submit(body, client=request.remote or "unknown", caller=_submitter(request))
         except RequestError as e:
             broker.audit.write("rejected", client=request.remote, error=str(e))
             return _error(400, str(e))
+        except Forbidden as e:
+            return _error(403, str(e))
         except RateLimited as e:
             return _error(429, str(e))
         except Unavailable as e:
             return _error(503, str(e))
         return web.json_response(req.view(), status=201)
 
+    def _wait_arg(request: web.Request) -> float:
+        wait = float(request.query.get("wait", "0"))
+        return max(0.0, min(wait, MAX_WAIT_SECONDS))
+
+    def _mine(request: web.Request, item) -> bool:
+        """With callers, each caller sees only its own requests and flows."""
+        return not broker.cfg.callers or item.caller == request["caller"]
+
     async def status(request: web.Request) -> web.Response:
         try:
-            wait = float(request.query.get("wait", "0"))
+            wait = _wait_arg(request)
         except ValueError:
             return _error(400, "wait must be a number")
-        wait = max(0.0, min(wait, MAX_WAIT_SECONDS))
-        req = await broker.wait(request.match_info["id"], wait)
-        if req is None:
+        req = broker.get(request.match_info["id"])
+        if req is not None and _mine(request, req):
+            req = await broker.wait(req.id, wait)
+        if req is None or not _mine(request, req):
             return _error(404, "unknown request")
         return web.json_response(req.view())
+
+    async def submit_flow(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _error(400, "body must be JSON")
+        if not isinstance(body, dict):
+            return _error(400, "body must be a JSON object")
+        try:
+            run = await broker.submit_flow(body, client=request.remote or "unknown", caller=_submitter(request))
+        except RequestError as e:
+            broker.audit.write("rejected", client=request.remote, flow=body.get("flow"), error=str(e))
+            return _error(400, str(e))
+        except Forbidden as e:
+            return _error(403, str(e))
+        except RateLimited as e:
+            return _error(429, str(e))
+        except Unavailable as e:
+            return _error(503, str(e))
+        return web.json_response(run.view(), status=201)
+
+    async def flow_status(request: web.Request) -> web.Response:
+        try:
+            wait = _wait_arg(request)
+        except ValueError:
+            return _error(400, "wait must be a number")
+        run = broker.get_flow(request.match_info["id"])
+        if run is not None and _mine(request, run):
+            run = await broker.wait_flow(run.id, wait)
+        if run is None or not _mine(request, run):
+            return _error(404, "unknown flow")
+        return web.json_response(run.view())
 
     async def update_status(request: web.Request) -> web.Response:
         """Results written by the root updater; read-only, and nothing here can start an update."""
@@ -120,5 +243,7 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
     app.router.add_get("/v1/actions", list_actions)
     app.router.add_post("/v1/requests", submit)
     app.router.add_get("/v1/requests/{id}", status)
+    app.router.add_post("/v1/flows", submit_flow)
+    app.router.add_get("/v1/flows/{id}", flow_status)
     app.router.add_get("/v1/updates/{id}", update_status)
     return app

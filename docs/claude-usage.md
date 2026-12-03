@@ -26,6 +26,11 @@ broker. A human approves each request in Discord with a one-time code.
 - `request-elevated list` also shows pre-approved requests: those exact requests run at once, without a
   decision. They still need an honest reason, are logged, and have their own hourly limit, so don't poll
   with them in a tight loop.
+- `request-elevated list` also shows flows: a fixed sequence of actions approved with one code. When a
+  job matches a flow, use `request-elevated flow run NAME -p key=value --reason "..."` instead of asking
+  for its steps one by one. It prints each step as it runs; exit 0 means every step succeeded, 1 means it
+  stopped at a step (or was aborted) and ran its failure path. Report which step and why.
+- 66 means this host may not use that action or flow. Don't look for another way to do it.
 - To update the broker itself, use the `self-update` action with the release tag and the full
   SHA of the merge commit on the config repo's main branch. Only after the approver has merged the
   PR (and tagged the release, if code changed). Put the PR numbers and what changes in the reason.

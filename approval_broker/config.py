@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import ipaddress
 import os
 import re
 import stat
@@ -25,6 +27,59 @@ class ParamSpec:
     description: str = ""
 
 
+REVERT_KINDS = ("none", "transient", "irreversible", "own")  # plus "inverse": another action undoes it
+UPDATER = "approval-broker-update"  # the self-update entry point: never pre-approvable, never a flow step
+
+
+@dataclass(frozen=True)
+class Revert:
+    """What undoes one use of an action.
+
+    none: read-only. transient: a brief change with nothing to undo afterwards (a restart). irreversible: no
+    action undoes it (take a restore point first). own: undone by its own mechanism (self-update's rollback).
+    inverse: run `action` with `params`, templates over the original action's parameters only.
+    """
+
+    kind: str
+    action: str = ""
+    params: dict[str, str] = field(default_factory=dict)
+
+    def describe(self) -> str:
+        if self.kind != "inverse":
+            return self.kind
+        return f"{self.action} " + " ".join(f"{k}={v}" for k, v in sorted(self.params.items()))
+
+
+IRREVERSIBLE = Revert("irreversible")
+
+
+@dataclass(frozen=True)
+class RevertSpec:
+    """One Revert for every use, or one per value of a parameter (`by`). Unlisted values without a
+    `default` count as irreversible: the cautious assumption."""
+
+    simple: Revert | None = None
+    by: str = ""
+    cases: dict[str, Revert] = field(default_factory=dict)
+    default: Revert | None = None
+
+    def resolve(self, params: dict[str, str]) -> Revert:
+        if self.simple is not None:
+            return self.simple
+        return self.cases.get(params.get(self.by, ""), self.default or IRREVERSIBLE)
+
+    def all(self) -> list[Revert]:
+        if self.simple is not None:
+            return [self.simple]
+        return [*self.cases.values(), self.default or IRREVERSIBLE]
+
+    def describe(self) -> str:
+        if self.simple is not None:
+            return self.simple.describe()
+        cases = [f"{v}: {r.describe()}" for v, r in sorted(self.cases.items())]
+        return f"by {self.by} (" + "; ".join(cases + [f"other: {(self.default or IRREVERSIBLE).describe()}"]) + ")"
+
+
 @dataclass(frozen=True)
 class ActionSpec:
     name: str
@@ -35,6 +90,52 @@ class ActionSpec:
     cwd: str
     timeout_seconds: int
     preapprovable: bool = False  # the action's own opt-in; a [[preapproved]] rule is still needed
+    revert: RevertSpec = RevertSpec(simple=IRREVERSIBLE)
+    target: str = ""  # template naming what it acts on (e.g. "{guest}"): flow locks and the restore-point rule
+    restore_point: bool = False  # it creates a restore point (a snapshot) for its target
+    unchanged_exit: int | None = None  # this exit code means "succeeded, changed nothing" (its revert is skipped)
+    flow_only: bool = False  # only usable as a step of a flow, never requested on its own
+    callers: tuple[str, ...] | None = None  # who may request it; None = no caller model (any client)
+    lease_callers: tuple[str, ...] = ()  # who may use it under a lease (not built yet; a subset of callers)
+
+    @property
+    def is_updater(self) -> bool:
+        return os.path.basename(self.argv[0]) == UPDATER
+
+
+@dataclass(frozen=True)
+class Caller:
+    """An agent host allowed to use the API: requests must come from one of its addresses and, when
+    require_token is set, carry its token (only the token's SHA-256 is stored, in the secrets file)."""
+
+    name: str
+    addresses: tuple[str, ...]
+    require_token: bool = True
+
+
+@dataclass(frozen=True)
+class FlowStepSpec:
+    id: str
+    action: str
+    params: dict[str, str]  # templates over the flow's parameters
+    ok_exit: tuple[int, ...] = (0,)
+    when_step: str = ""  # run only if this earlier step ran and exited with one of when_exit
+    when_exit: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class FlowSpec:
+    """A reviewed sequence of existing actions, approved once as a whole."""
+
+    name: str
+    description: str
+    params: dict[str, ParamSpec]
+    steps: tuple[FlowStepSpec, ...]
+    on_failure: tuple[FlowStepSpec, ...] = ()  # explicit failure steps, run in order, best effort
+    revert_on_failure: bool = False  # on_failure = "revert": undo the completed steps, newest first
+    timeout_seconds: int = 3600
+    irreversible_ok: str = ""  # why irreversible steps without a restore point are acceptable
+    callers: tuple[str, ...] | None = None
 
 
 ANNOUNCE = ("silent", "none")
@@ -45,13 +146,16 @@ class PreapprovalRule:
     """Requests for exactly this action with exactly these parameter values run without a decision."""
 
     name: str
-    action: str
-    params: dict[str, frozenset[str]]  # every parameter of the action -> its allowed exact values
+    action: str  # the action's name, or the flow's name when kind == "flow"
+    params: dict[str, frozenset[str]]  # every parameter of the action (or flow) -> its allowed exact values
     announce: str = "silent"  # "silent": a Discord message without a notification; "none": audit log only
+    kind: str = "action"  # "action" or "flow"
+    callers: tuple[str, ...] | None = None  # who it applies to; None = no caller model
 
-    def matches(self, action: str, params: dict[str, str]) -> bool:
-        return action == self.action and set(params) == set(self.params) and all(
-            params[k] in self.params[k] for k in params)
+    def matches(self, action: str, params: dict[str, str], kind: str = "action", caller: str = "") -> bool:
+        return (kind == self.kind and action == self.action and set(params) == set(self.params)
+                and all(params[k] in self.params[k] for k in params)
+                and (self.callers is None or caller in self.callers))
 
 
 @dataclass(frozen=True)
@@ -61,6 +165,7 @@ class RawSpec:
     cwd: str
     timeout_seconds: int
     allowed_executables: tuple[str, ...]
+    callers: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +180,7 @@ class Policy:
     max_command_chars: int = 1500
     max_preapproved_per_hour: int = 120
     untrusted_paths: tuple[str, ...] = tuple(DEFAULT_UNTRUSTED_PATHS)
+    default_callers: tuple[str, ...] = ()  # callers of actions, flows and rules that don't name their own
 
 
 @dataclass(frozen=True)
@@ -82,6 +188,7 @@ class Secrets:
     discord_token: str
     totp_secret: str
     api_token: str = ""
+    caller_tokens: dict[str, str] = field(default_factory=dict)  # caller name -> SHA-256 hex of its token
 
 
 @dataclass(frozen=True)
@@ -98,7 +205,13 @@ class Config:
     secrets_file: Path
     discord_file: Path | None = None
     preapproved: tuple[PreapprovalRule, ...] = ()
+    callers: dict[str, Caller] = field(default_factory=dict)  # empty: no caller model (one client, api_token)
+    flows: dict[str, FlowSpec] = field(default_factory=dict)
     secrets: Secrets | None = field(default=None, compare=False)
+
+    def may_use(self, caller: str, allowed: tuple[str, ...] | None) -> bool:
+        """Without [callers] every client that passes the API token may use everything (as before v0.4)."""
+        return allowed is None or caller in allowed
 
 
 def _int(table: dict, key: str, default: int, minimum: int = 0) -> int:
@@ -115,9 +228,75 @@ def _str(table: dict, key: str, default: str | None = None) -> str:
     return value
 
 
+ACTION_KEYS = {"description", "argv", "params", "run_as", "cwd", "timeout_seconds", "preapprovable", "revert",
+               "target", "restore_point", "unchanged_exit", "flow_only", "callers", "lease_callers"}
+
+
+def _placeholders(text: str) -> set[str]:
+    return set(PLACEHOLDER_RE.findall(text))
+
+
+def _parse_revert_one(where: str, value, params: set[str]) -> Revert:
+    if isinstance(value, str):
+        if value not in REVERT_KINDS:
+            raise ConfigError(f"{where}: revert must be one of {REVERT_KINDS} or a table {{action, params}}")
+        return Revert(value)
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: revert must be a string or a table")
+    unknown = set(value) - {"action", "params"}
+    if unknown:
+        raise ConfigError(f"{where}: unknown keys in revert: {sorted(unknown)}")
+    action = value.get("action")
+    rparams = value.get("params", {})
+    if not isinstance(action, str) or not NAME_RE.match(action):
+        raise ConfigError(f"{where}: revert.action must name an action")
+    if not isinstance(rparams, dict) or not all(isinstance(v, str) for v in rparams.values()):
+        raise ConfigError(f"{where}: revert.params must be a table of strings")
+    for k, v in rparams.items():
+        if not _placeholders(v) <= params:
+            raise ConfigError(f"{where}: revert param {k}={v!r} may only use this action's own parameters "
+                              f"({sorted(params)}): a revert can't depend on the action's output")
+    return Revert("inverse", action, dict(rparams))
+
+
+def _parse_revert(name: str, table: dict, params: dict[str, ParamSpec]) -> RevertSpec:
+    if "revert" not in table:
+        raise ConfigError(f"action {name}: revert is required: one of {REVERT_KINDS}, an inverse "
+                          "{action, params}, or {by = <param>, <value> = ...} (see the README)")
+    value = table["revert"]
+    where = f"action {name}"
+    if isinstance(value, dict) and "by" in value:
+        by = value["by"]
+        if by not in params:
+            raise ConfigError(f"{where}: revert.by must name one of its parameters ({sorted(params)})")
+        cases = {}
+        for k, v in value.items():
+            if k in ("by", "default"):
+                continue
+            if not params[by].pattern.fullmatch(k):
+                raise ConfigError(f"{where}: revert case {k!r} doesn't match the pattern of {by}")
+            cases[k] = _parse_revert_one(f"{where} ({by}={k})", v, set(params))
+        if not cases:
+            raise ConfigError(f"{where}: revert.by needs at least one value")
+        default = _parse_revert_one(f"{where} (default)", value["default"], set(params)) if "default" in value else None
+        return RevertSpec(by=by, cases=cases, default=default)
+    return RevertSpec(simple=_parse_revert_one(where, value, set(params)))
+
+
+def _names(where: str, value) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and NAME_RE.match(v) for v in value):
+        raise ConfigError(f"{where} must be a list of caller names")
+    return tuple(value)
+
+
 def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
     if not NAME_RE.match(name):
         raise ConfigError(f"action name {name!r} must match {NAME_RE.pattern}")
+    if not isinstance(table, dict):
+        raise ConfigError(f"action {name} must be a table")
+    unknown = set(table) - ACTION_KEYS
+    if unknown:
+        raise ConfigError(f"action {name}: unknown keys {sorted(unknown)}")
     argv = table.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise ConfigError(f"action {name}: argv must be a non-empty list of strings")
@@ -143,8 +322,26 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
     preapprovable = table.get("preapprovable", False)
     if not isinstance(preapprovable, bool):
         raise ConfigError(f"action {name}: preapprovable must be true or false")
-    if preapprovable and os.path.basename(argv[0]) == "approval-broker-update":
+    if preapprovable and os.path.basename(argv[0]) == UPDATER:
         raise ConfigError(f"action {name}: updating the broker itself can never be pre-approved")
+    revert = _parse_revert(name, table, params)
+    if preapprovable and not (revert.simple is not None and revert.simple.kind == "none"):
+        raise ConfigError(f"action {name}: only read-only actions (revert = \"none\") can be preapprovable")
+    target = _str(table, "target", "")
+    if not _placeholders(target) <= set(params):
+        raise ConfigError(f"action {name}: target may only use its parameters ({sorted(params)})")
+    flags = {}
+    for key in ("restore_point", "flow_only"):
+        flags[key] = table.get(key, False)
+        if not isinstance(flags[key], bool):
+            raise ConfigError(f"action {name}: {key} must be true or false")
+    if flags["restore_point"] and not target:
+        raise ConfigError(f"action {name}: restore_point needs a target (what it makes a restore point for)")
+    if flags["flow_only"] and preapprovable:
+        raise ConfigError(f"action {name}: a flow_only action can't be preapprovable")
+    unchanged = table.get("unchanged_exit")
+    if unchanged is not None and (not isinstance(unchanged, int) or isinstance(unchanged, bool) or not 0 < unchanged < 256):
+        raise ConfigError(f"action {name}: unchanged_exit must be an exit code from 1 to 255")
     return ActionSpec(
         name=name,
         description=_str(table, "description", ""),
@@ -154,11 +351,207 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
         cwd=cwd,
         timeout_seconds=_int(table, "timeout_seconds", 120, 1),
         preapprovable=preapprovable,
+        revert=revert,
+        target=target,
+        restore_point=flags["restore_point"],
+        unchanged_exit=unchanged,
+        flow_only=flags["flow_only"],
+        callers=_names(f"action {name}: callers", table["callers"]) if "callers" in table else None,
+        lease_callers=_names(f"action {name}: lease_callers", table["lease_callers"]) if "lease_callers" in table else (),
     )
 
 
-def _parse_preapproved(items, actions: dict[str, ActionSpec]) -> tuple[PreapprovalRule, ...]:
-    """[[preapproved]] tables. Each names one preapprovable action and exact values for all its params."""
+def _check_reverts(actions: dict[str, ActionSpec]) -> None:
+    """Inverse reverts must name an existing action and give it exactly its parameters."""
+    for a in actions.values():
+        for r in a.revert.all():
+            if r.kind != "inverse":
+                continue
+            target = actions.get(r.action)
+            if target is None:
+                raise ConfigError(f"action {a.name}: revert names unknown action {r.action!r}")
+            if target.is_updater:
+                raise ConfigError(f"action {a.name}: a revert can't update the broker")
+            if set(r.params) != set(target.params):
+                raise ConfigError(f"action {a.name}: revert must give {r.action} exactly its params {sorted(target.params)}")
+            for k, v in r.params.items():
+                if not _placeholders(v) and not target.params[k].pattern.fullmatch(v):
+                    raise ConfigError(f"action {a.name}: revert param {k}={v!r} doesn't match {r.action}'s pattern")
+
+
+def _parse_callers(table) -> dict[str, Caller]:
+    if table is None:
+        return {}
+    if not isinstance(table, dict):
+        raise ConfigError("callers must be tables: [callers.<name>]")
+    callers = {}
+    for name, t in table.items():
+        if not NAME_RE.match(name) or not isinstance(t, dict):
+            raise ConfigError(f"caller {name!r}: the name must match {NAME_RE.pattern} and it must be a table")
+        unknown = set(t) - {"addresses", "require_token"}
+        if unknown:
+            raise ConfigError(f"caller {name}: unknown keys {sorted(unknown)}")
+        addrs = t.get("addresses")
+        if not isinstance(addrs, list) or not addrs:
+            raise ConfigError(f"caller {name}: addresses must be a non-empty list")
+        try:
+            norm = tuple(str(ipaddress.ip_address(a)) for a in addrs)
+        except (ValueError, TypeError) as e:
+            raise ConfigError(f"caller {name}: {e}") from None
+        require = t.get("require_token", True)
+        if not isinstance(require, bool):
+            raise ConfigError(f"caller {name}: require_token must be true or false")
+        callers[name] = Caller(name, norm, require)
+    seen: dict[str, str] = {}
+    for c in callers.values():
+        for a in c.addresses:
+            if a in seen:
+                raise ConfigError(f"address {a} belongs to both {seen[a]} and {c.name}")
+            seen[a] = c.name
+    return callers
+
+
+def _resolve_callers(where: str, given: tuple[str, ...] | None, callers: dict[str, Caller],
+                     default: tuple[str, ...]) -> tuple[str, ...] | None:
+    """None without a caller model; otherwise the given list (checked) or the policy default."""
+    if not callers:
+        if given is not None:
+            raise ConfigError(f"{where}: callers needs [callers.<name>] tables first")
+        return None
+    unknown = set(given or ()) - set(callers)
+    if unknown:
+        raise ConfigError(f"{where}: unknown callers {sorted(unknown)}")
+    return default if given is None else given
+
+
+def _render(template: str, values: dict[str, str]) -> str:
+    return PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], template)
+
+
+def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str, ParamSpec],
+                earlier: list[FlowStepSpec], failure: bool) -> FlowStepSpec:
+    if not isinstance(t, dict):
+        raise ConfigError(f"flow {flow}: steps must be tables")
+    sid = t.get("id")
+    where = f"flow {flow}, step {sid!r}"
+    if not isinstance(sid, str) or not NAME_RE.match(sid):
+        raise ConfigError(f"{where}: id must match {NAME_RE.pattern}")
+    unknown = set(t) - ({"id", "action", "params", "ok_exit"} | (set() if failure else {"when"}))
+    if unknown:
+        raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+    spec = actions.get(t.get("action"))
+    if spec is None:
+        raise ConfigError(f"{where}: no action {t.get('action')!r}")
+    if spec.is_updater:
+        raise ConfigError(f"{where}: updating the broker can't be a flow step")
+    params = t.get("params", {})
+    if not isinstance(params, dict) or not all(isinstance(v, str) for v in params.values()):
+        raise ConfigError(f"{where}: params must be a table of strings")
+    if set(params) != set(spec.params):
+        raise ConfigError(f"{where}: give {spec.name} exactly its params {sorted(spec.params)}")
+    for k, v in params.items():
+        if not _placeholders(v) <= set(fparams):
+            raise ConfigError(f"{where}: {k}={v!r} may only use the flow's params ({sorted(fparams)})")
+        if not _placeholders(v) and not spec.params[k].pattern.fullmatch(v):
+            raise ConfigError(f"{where}: {k}={v!r} doesn't match {spec.name}'s pattern")
+    ok = t.get("ok_exit", [0])
+    if not isinstance(ok, list) or not ok or not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 256 for c in ok):
+        raise ConfigError(f"{where}: ok_exit must be a non-empty list of exit codes")
+    when_step, when_exit = "", ()
+    if "when" in t:
+        w = t["when"]
+        if not isinstance(w, dict) or set(w) != {"step", "exit"}:
+            raise ConfigError(f"{where}: when must be {{step = <earlier step id>, exit = [codes]}}")
+        if w["step"] not in {e.id for e in earlier}:
+            raise ConfigError(f"{where}: when.step must name an earlier step")
+        ex = w["exit"]
+        if not isinstance(ex, list) or not ex or not all(isinstance(c, int) and not isinstance(c, bool) for c in ex):
+            raise ConfigError(f"{where}: when.exit must be a non-empty list of exit codes")
+        when_step, when_exit = w["step"], tuple(ex)
+    return FlowStepSpec(sid, spec.name, dict(params), tuple(ok), when_step, when_exit)
+
+
+def restore_point_problems(steps: list[tuple[str, ActionSpec, str, Revert | None]]) -> list[str]:
+    """Steps are (id, action, target, revert or None when not known yet). An irreversible step needs an
+    earlier step that makes a restore point for the same target."""
+    problems, protected = [], set()
+    for sid, spec, target, revert in steps:
+        if revert is not None and revert.kind == "irreversible" and not (target and target in protected):
+            problems.append(f"step {sid} ({spec.name}) is irreversible"
+                            + (f" on {target}" if target else "") + " and no earlier step makes a restore point for it")
+        if spec.restore_point and target:
+            protected.add(target)
+    return problems
+
+
+def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str, Caller],
+                default_callers: tuple[str, ...]) -> FlowSpec:
+    where = f"flow {name}"
+    if not NAME_RE.match(name) or not isinstance(t, dict):
+        raise ConfigError(f"{where}: the name must match {NAME_RE.pattern} and it must be a table")
+    unknown = set(t) - {"description", "params", "steps", "on_failure", "timeout_minutes", "irreversible_ok", "callers"}
+    if unknown:
+        raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+    fparams: dict[str, ParamSpec] = {}
+    for pname, ptable in (t.get("params") or {}).items():
+        if not isinstance(ptable, dict) or "pattern" not in ptable:
+            raise ConfigError(f"{where}: param {pname} needs a pattern")
+        try:
+            fparams[pname] = ParamSpec(pname, re.compile(_str(ptable, "pattern")), _str(ptable, "description", ""))
+        except re.error as e:
+            raise ConfigError(f"{where}: param {pname} pattern: {e}") from e
+    raw_steps = t.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ConfigError(f"{where}: steps must be a non-empty array of tables ([[flows.{name}.steps]])")
+    steps: list[FlowStepSpec] = []
+    for st in raw_steps:
+        steps.append(_parse_step(name, st, actions, fparams, steps, failure=False))
+    of = t.get("on_failure", [])
+    revert_on_failure = of == "revert"
+    failure: list[FlowStepSpec] = []
+    if not revert_on_failure:
+        if not isinstance(of, list):
+            raise ConfigError(f"{where}: on_failure must be \"revert\" or an array of step tables")
+        for st in of:
+            failure.append(_parse_step(name, st, actions, fparams, steps, failure=True))
+    ids = [s.id for s in steps + failure]
+    if len(ids) != len(set(ids)):
+        raise ConfigError(f"{where}: step ids must be unique")
+    used = {p for s in steps + failure for v in s.params.values() for p in _placeholders(v)}
+    if set(fparams) - used:
+        raise ConfigError(f"{where}: params {sorted(set(fparams) - used)} aren't used by any step")
+    irreversible_ok = _str(t, "irreversible_ok", "")
+    if not irreversible_ok:
+        # Where the kind is known without the values, check now; per-value reverts are checked per request.
+        known = []
+        for s in steps:
+            spec = actions[s.action]
+            target = _render(spec.target, s.params)  # symbolic: in terms of the flow's params
+            known.append((s.id, spec, target, spec.revert.simple))
+        problems = restore_point_problems(known)
+        if problems:
+            raise ConfigError(f"{where}: {problems[0]}; add one, or set irreversible_ok = \"<why>\"")
+    minutes = _int(t, "timeout_minutes", 60, 1)
+    return FlowSpec(
+        name=name,
+        description=_str(t, "description", ""),
+        params=fparams,
+        steps=tuple(steps),
+        on_failure=tuple(failure),
+        revert_on_failure=revert_on_failure,
+        timeout_seconds=minutes * 60,
+        irreversible_ok=irreversible_ok,
+        callers=_resolve_callers(where, _names(f"{where}: callers", t["callers"]) if "callers" in t else None,
+                                 callers, default_callers),
+    )
+
+
+def _parse_preapproved(items, actions: dict[str, ActionSpec], flows: dict[str, FlowSpec] | None = None,
+                       callers: dict[str, Caller] | None = None,
+                       default_callers: tuple[str, ...] = ()) -> tuple[PreapprovalRule, ...]:
+    """[[preapproved]] tables. Each names one preapprovable action (or a flow of read-only steps) and exact
+    values for all its params."""
+    flows, callers = flows or {}, callers or {}
     if items is None:
         return ()
     if not isinstance(items, list) or not all(isinstance(t, dict) for t in items):
@@ -171,14 +564,33 @@ def _parse_preapproved(items, actions: dict[str, ActionSpec]) -> tuple[Preapprov
         if name in names:
             raise ConfigError(f"preapproved rule {name}: the name is used twice")
         names.add(name)
-        unknown = set(t) - {"name", "action", "params", "announce"}
+        unknown = set(t) - {"name", "action", "flow", "params", "announce", "callers"}
         if unknown:
             raise ConfigError(f"preapproved rule {name}: unknown keys {sorted(unknown)}")
-        spec = actions.get(t.get("action"))
-        if spec is None:
-            raise ConfigError(f"preapproved rule {name}: no action {t.get('action')!r}")
-        if not spec.preapprovable:
-            raise ConfigError(f"preapproved rule {name}: action {spec.name} isn't marked preapprovable = true")
+        if ("action" in t) == ("flow" in t):
+            raise ConfigError(f"preapproved rule {name}: give exactly one of action or flow")
+        kind = "flow" if "flow" in t else "action"
+        if kind == "flow":
+            spec = flows.get(t["flow"])
+            if spec is None:
+                raise ConfigError(f"preapproved rule {name}: no flow {t['flow']!r}")
+            for s in spec.steps + spec.on_failure:
+                a = actions[s.action]
+                if not a.preapprovable:
+                    raise ConfigError(f"preapproved rule {name}: step {s.id} of flow {spec.name} uses {a.name}, "
+                                      "which isn't preapprovable (only flows of read-only steps can be)")
+        else:
+            spec = actions.get(t.get("action"))
+            if spec is None:
+                raise ConfigError(f"preapproved rule {name}: no action {t.get('action')!r}")
+            if not spec.preapprovable:
+                raise ConfigError(f"preapproved rule {name}: action {spec.name} isn't marked preapprovable = true")
+        rule_callers = _resolve_callers(f"preapproved rule {name}",
+                                        _names(f"preapproved rule {name}: callers", t["callers"]) if "callers" in t else None,
+                                        callers, default_callers)
+        if rule_callers is not None and not set(rule_callers) <= set(spec.callers or ()):
+            raise ConfigError(f"preapproved rule {name}: callers {sorted(set(rule_callers) - set(spec.callers or ()))} "
+                              f"may not use {spec.name} at all")
         raw = t.get("params", {})
         if not isinstance(raw, dict):
             raise ConfigError(f"preapproved rule {name}: params must be a table")
@@ -197,7 +609,7 @@ def _parse_preapproved(items, actions: dict[str, ActionSpec]) -> tuple[Preapprov
         announce = t.get("announce", "silent")
         if announce not in ANNOUNCE:
             raise ConfigError(f"preapproved rule {name}: announce must be one of {ANNOUNCE}")
-        rules.append(PreapprovalRule(name, spec.name, params, announce))
+        rules.append(PreapprovalRule(name, spec.name, params, announce, kind, rule_callers))
     return tuple(rules)
 
 
@@ -224,12 +636,34 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         max_preapproved_per_hour=_int(pol, "max_preapproved_per_hour", 120, 1),
         untrusted_paths=tuple(os.path.normpath(p) for p in untrusted),
     )
+    callers = _parse_callers(data.get("callers"))
+    default_callers = _names("policy.default_callers", pol.get("default_callers", []))
+    if default_callers and not callers:
+        raise ConfigError("policy.default_callers needs [callers.<name>] tables")
+    if set(default_callers) - set(callers):
+        raise ConfigError(f"policy.default_callers: unknown callers {sorted(set(default_callers) - set(callers))}")
+    policy = dataclasses.replace(policy, default_callers=default_callers)
 
     default_run_as = _str(data.get("defaults", {}), "run_as", "")
     actions = {
         name: _parse_action(name, table, default_run_as)
         for name, table in (data.get("actions") or {}).items()
     }
+    _check_reverts(actions)
+    for name, a in list(actions.items()):
+        given = a.callers
+        if a.flow_only:
+            if given:
+                raise ConfigError(f"action {name}: a flow_only action can't have callers; it runs only inside flows")
+            given = () if callers else None
+        resolved = _resolve_callers(f"action {name}", given, callers, default_callers)
+        if not callers and a.lease_callers:
+            raise ConfigError(f"action {name}: lease_callers needs [callers.<name>] tables first")
+        if not set(a.lease_callers) <= set(resolved or ()):
+            raise ConfigError(f"action {name}: lease_callers must be a subset of callers")
+        actions[name] = dataclasses.replace(a, callers=resolved)
+    flows = {name: _parse_flow(name, t, actions, callers, default_callers)
+             for name, t in (data.get("flows") or {}).items()}
 
     allowed_exes = raw.get("allowed_executables", [])
     if not isinstance(allowed_exes, list) or not all(isinstance(p, str) and os.path.isabs(p) for p in allowed_exes):
@@ -243,6 +677,8 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         cwd=raw_cwd,
         timeout_seconds=_int(raw, "timeout_seconds", 120, 1),
         allowed_executables=tuple(allowed_exes),
+        callers=_resolve_callers("raw", _names("raw.callers", raw["callers"]) if "callers" in raw else None,
+                                 callers, default_callers),
     )
 
     # Discord IDs may live in a separate host-local file, so the main config
@@ -281,7 +717,9 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         raw=raw_spec,
         secrets_file=Path(_str(data, "secrets_file", "/etc/approval-broker/secrets.toml")),
         discord_file=Path(discord_file) if discord_file else None,
-        preapproved=_parse_preapproved(data.get("preapproved"), actions),
+        preapproved=_parse_preapproved(data.get("preapproved"), actions, flows, callers, default_callers),
+        callers=callers,
+        flows=flows,
     )
     if load_secrets_file:
         cfg = Config(**{**cfg.__dict__, "secrets": load_secrets(cfg.secrets_file)})
@@ -297,10 +735,16 @@ def load_secrets(path: Path) -> Secrets:
     with open(path, "rb") as f:
         data = tomllib.load(f)
     try:
+        tokens = data.get("caller_tokens", {})
+        if not isinstance(tokens, dict) or not all(
+                isinstance(v, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in tokens.values()):
+            raise ConfigError("caller_tokens must map caller names to \"sha256:<64 hex digits>\" "
+                              "(approval-broker gen-caller-token prints the line)")
         return Secrets(
             discord_token=_str(data, "discord_token"),
             totp_secret=_str(data, "totp_secret"),
             api_token=_str(data, "api_token", ""),
+            caller_tokens={k: v.split(":", 1)[1] for k, v in tokens.items()},
         )
     except ConfigError as e:
         raise ConfigError(f"{path}: {e}") from e

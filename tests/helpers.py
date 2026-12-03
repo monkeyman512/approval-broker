@@ -22,6 +22,7 @@ totp_max_failures = 3
 totp_lockout_seconds = 900
 output_limit_bytes = 1024
 untrusted_paths = ["/home/agent", "{untrusted}"]
+{policy}
 [raw]
 enabled = {raw}
 cwd = "/"
@@ -30,21 +31,23 @@ timeout_seconds = 5
 description = "Echo a word"
 argv = ["echo", "hello", "{{word}}"]
 timeout_seconds = 5
+revert = "none"
 [actions.echo.params.word]
 pattern = "^[a-z]+$"
 [actions.sleep]
 description = "Sleep"
 argv = ["sleep", "{{seconds}}"]
 timeout_seconds = 1
+revert = "none"
 [actions.sleep.params.seconds]
 pattern = "^[0-9]+$"
 """
 
 
-def make_config(raw: bool = True, extra: str = ""):
+def make_config(raw: bool = True, extra: str = "", policy: str = ""):
     tmp = Path(tempfile.mkdtemp(prefix="ab-test-"))
     untrusted = tmp / "untrusted"
     untrusted.mkdir()
     path = tmp / "config.toml"
-    path.write_text(textwrap.dedent(BASE).format(state=tmp / "state", untrusted=untrusted, raw=str(raw).lower()) + extra)
+    path.write_text(textwrap.dedent(BASE).format(state=tmp / "state", untrusted=untrusted, raw=str(raw).lower(), policy=policy) + extra)
     return load_config(path, load_secrets_file=False), tmp

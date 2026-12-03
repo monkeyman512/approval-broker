@@ -3,7 +3,7 @@
 
 Standard library only. Settings come from flags or the environment:
   APPROVAL_BROKER_URL    e.g. http://<broker-hostname>:8787
-  APPROVAL_BROKER_TOKEN  optional bearer token (it only allows submitting requests)
+  APPROVAL_BROKER_TOKEN  this host's caller token, if the broker requires one (it only allows asking)
 
 Examples:
   request-elevated list
@@ -12,11 +12,16 @@ Examples:
   request-elevated run --detach ...        # print the request ID and return
   request-elevated status <id> --wait      # wait for a detached request
   request-elevated update-status <update-id> --wait   # follow a self-update to the end
+  request-elevated flow run patch-vm -p guest=gpu-01 --reason "..."   # one approval for every step
+  request-elevated flow status <flow-id> --wait
 
 Exit codes: the command's own exit code when it ran; 77 denied; 78 expired;
-65 request rejected; 69 broker unavailable or error; 70 command failed to start or timed out.
+65 request rejected; 66 this caller may not use it (403); 69 broker unavailable, wrong token or error; 70 command
+failed to start or timed out.
 update-status: 0 succeeded (or still running without --wait); 65 rejected; 70 failed or rolled
 back; 71 the rollback failed too (the broker may be down).
+flow: 0 every step succeeded; 1 it stopped at a step (or was aborted) and took its failure path;
+77 denied; 78 expired.
 """
 
 from __future__ import annotations
@@ -29,8 +34,9 @@ import time
 import urllib.error
 import urllib.request
 
-EX_DATAERR, EX_UNAVAILABLE, EX_SOFTWARE, EX_DENIED, EX_EXPIRED = 65, 69, 70, 77, 78
-TERMINAL = {"succeeded", "failed", "denied", "expired", "error"}
+EX_DATAERR, EX_NOINPUT, EX_UNAVAILABLE, EX_SOFTWARE, EX_DENIED, EX_EXPIRED = 65, 66, 69, 70, 77, 78
+TERMINAL = {"succeeded", "failed", "denied", "expired", "error", "aborted"}
+NEW_UPDATE_GRACE_SECONDS = 60  # a just-queued update may not be visible yet
 UPDATE_TERMINAL = {"succeeded", "failed", "rolled_back", "rollback_failed", "rejected"}
 UPDATE_EXIT = {"succeeded": 0, "rejected": 65, "failed": 70, "rolled_back": 70, "rollback_failed": 71}
 RESTART_GRACE_SECONDS = 600  # an update restarts the broker; keep retrying this long
@@ -40,6 +46,7 @@ class BrokerError(Exception):
     def __init__(self, message: str, code: int) -> None:
         super().__init__(message)
         self.code = code
+        self.http = 0
 
 
 def call(base: str, token: str, method: str, path: str, body: dict | None = None, timeout: float = 70) -> dict:
@@ -58,8 +65,10 @@ def call(base: str, token: str, method: str, path: str, body: dict | None = None
             message = json.load(e).get("error", e.reason)
         except Exception:  # noqa: BLE001
             message = e.reason
-        code = EX_DATAERR if e.code in (400, 404) else EX_UNAVAILABLE
-        raise BrokerError(f"broker returned {e.code}: {message}", code) from None
+        code = EX_DATAERR if e.code in (400, 404) else EX_NOINPUT if e.code == 403 else EX_UNAVAILABLE
+        err = BrokerError(f"broker returned {e.code}: {message}", code)
+        err.http = e.code
+        raise err from None
     except (urllib.error.URLError, OSError) as e:
         raise BrokerError(f"cannot reach broker at {base}: {e}", EX_UNAVAILABLE) from None
 
@@ -116,12 +125,26 @@ def cmd_list(args) -> int:
         print(f"    argv: {json.dumps(a['argv'])}   run_as: {a['run_as'] or 'broker user'}")
         for name, p in a["params"].items():
             print(f"    -p {name}=VALUE   must match /{p['pattern']}/  {p['description']}")
+    flows = info.get("flows") or []
+    if flows:
+        print("\nflows (one approval covers every step; use: request-elevated flow run NAME -p ...):")
+        for f in flows:
+            print(f"{f['name']}: {f['description']}")
+            for name, p in f["params"].items():
+                print(f"    -p {name}=VALUE   must match /{p['pattern']}/  {p['description']}")
+            for i, st in enumerate(f["steps"], 1):
+                cond = f"   (only if {st['when']['step']} exits {'/'.join(map(str, st['when']['exit']))})" if st.get("when") else ""
+                print(f"    {i}. {st['action']} {' '.join(f'{k}={v}' for k, v in st['params'].items())}{cond}")
+            of = f["on_failure"]
+            print("    on failure: " + ("undo the completed steps" if of == "revert" else
+                                         "; ".join(f"{x['action']} {' '.join(f'{k}={v}' for k, v in x['params'].items())}" for x in of) or "stop"))
     rules = info.get("preapproved") or []
     if rules:
         print("\npre-approved (these run without a decision; exactly these values only):")
         for r in rules:
             vals = "  ".join(f"{k}={'|'.join(v)}" for k, v in r["params"].items()) or "(no params)"
-            print(f"    {r['action']}  {vals}   [rule {r['name']}]")
+            kind = "flow " if r.get("kind") == "flow" else ""
+            print(f"    {kind}{r['action']}  {vals}   [rule {r['name']}]")
     raw = info["raw"]
     print(f"\nfree-form (--raw) commands: {'enabled, run as ' + (raw['run_as'] or 'broker user') if raw['enabled'] else 'disabled'}")
     if raw["enabled"] and raw["allowed_executables"]:
@@ -139,14 +162,8 @@ def cmd_run(args) -> int:
     else:
         if not args.action or args.argv:
             raise BrokerError("give --action NAME (with -p key=value), or --raw -- COMMAND...", EX_DATAERR)
-        params = {}
-        for item in args.param:
-            key, sep, value = item.partition("=")
-            if not sep:
-                raise BrokerError(f"-p expects key=value, got {item!r}", EX_DATAERR)
-            params[key] = value
         body["action"] = args.action
-        body["params"] = params
+        body["params"] = _params(args.param)
     view = call(args.url, args.token, "POST", "/v1/requests", body)
     say(f"request {view['id']} sent: {view['command']}")
     say(f"runs as {view['run_as'] or 'broker user'}; fingerprint {view['fingerprint']}")
@@ -184,6 +201,9 @@ def cmd_update_status(args) -> int:
             view = call(args.url, args.token, "GET", f"/v1/updates/{update_id}" + ("?wait=50" if long_poll else ""))
             unreachable_since = None
         except BrokerError as e:
+            if args.wait and e.http == 404 and shown is None and time.monotonic() - started < NEW_UPDATE_GRACE_SECONDS:
+                time.sleep(5)  # the updater hasn't written the update's first result yet
+                continue
             if not args.wait or e.code != EX_UNAVAILABLE:
                 raise
             unreachable_since = unreachable_since or time.monotonic()
@@ -208,6 +228,104 @@ def cmd_update_status(args) -> int:
     else:
         print(view.get("summary") or f"{update_id}: {view['status']}")
     return UPDATE_EXIT.get(view["status"], 0)
+
+
+def _params(items: list[str]) -> dict:
+    params = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise BrokerError(f"-p expects key=value, got {item!r}", EX_DATAERR)
+        params[key] = value
+    return params
+
+
+def _flow_progress(view: dict, shown: dict) -> None:
+    for st in view.get("step_status", []):
+        if shown.get(st["id"]) != st["status"] and st["status"] != "waiting":
+            shown[st["id"]] = st["status"]
+            r = st.get("result") or {}
+            extra = f" (exit {r.get('exit_code')})" if r and st["status"] != "running" else ""
+            say(f"flow {view['id']}: step {st['id']} {st['status']}{extra}")
+    for f in view.get("failure_status", []):
+        key = "failure:" + f["id"]
+        if shown.get(key) != f["status"] and f["status"] != "running":
+            shown[key] = f["status"]
+            say(f"flow {view['id']}: failure path: {f['summary']}: {f['status']}")
+
+
+def _flow_wait(args, view: dict, max_wait: float | None) -> dict:
+    started = time.monotonic()
+    shown: dict = {}
+    status = view["status"]
+    _flow_progress(view, shown)
+    while view["status"] not in TERMINAL:
+        if max_wait is not None and time.monotonic() - started >= max_wait:
+            say(f"stopped waiting; flow {view['id']} is still {view['status']}. "
+                f"Check later with: request-elevated flow status {view['id']} --wait")
+            return view
+        view = call(args.url, args.token, "GET", f"/v1/flows/{view['id']}?wait=50")
+        if view["status"] != status:
+            status = view["status"]
+            say(f"flow {view['id']} is now {status}")
+        _flow_progress(view, shown)
+    return view
+
+
+def _flow_finish(view: dict) -> int:
+    for st in view.get("step_status", []) + view.get("failure_status", []):
+        r = st.get("result")
+        if not r:
+            continue
+        print(f"=== {st['id']} ({st['status']}, exit {r.get('exit_code')})")
+        sys.stdout.write(r.get("stdout", ""))
+        if r.get("stderr"):
+            sys.stdout.write(r["stderr"])
+        if r.get("error"):
+            print(f"[{r['error']}]")
+    status = view["status"]
+    if view.get("note"):
+        say(f"flow {view['id']}: {view['note']}")
+    if status == "succeeded":
+        return 0
+    if status == "denied":
+        say(f"flow {view['id']} was denied")
+        return EX_DENIED
+    if status == "expired":
+        say(f"flow {view['id']} expired without a decision")
+        return EX_EXPIRED
+    if status == "error":
+        return EX_UNAVAILABLE
+    if status in ("failed", "aborted"):
+        return 1
+    return 0  # still running after --max-wait
+
+
+def cmd_flow_run(args) -> int:
+    body = {"flow": args.name, "params": _params(args.param), "reason": args.reason}
+    view = call(args.url, args.token, "POST", "/v1/flows", body)
+    say(f"flow {view['id']} ({view['flow']}) sent; fingerprint {view['fingerprint']}")
+    for i, st in enumerate(view["steps"], 1):
+        say(f"  {i}. {st['command']}   [revert: {st['revert']}]")
+    if args.detach:
+        print(view["id"])
+        return 0
+    say(f"pre-approved by rule {view['preapproved']}; running without a decision" if view.get("preapproved")
+        else "waiting for approval in Discord (one code covers every step)...")
+    return _flow_finish(_flow_wait(args, view, args.max_wait))
+
+
+def cmd_flow_status(args) -> int:
+    view = call(args.url, args.token, "GET", f"/v1/flows/{args.id}")
+    if args.wait:
+        view = _flow_wait(args, view, args.max_wait)
+    if args.json:
+        print(json.dumps(view, indent=2))
+        return 0
+    if view["status"] not in TERMINAL:
+        say(f"flow {view['id']} is {view['status']}" + (f", at step {view['current']}" if view.get("current") else ""))
+        return 0
+    return _flow_finish(view)
 
 
 def main() -> int:
@@ -237,6 +355,21 @@ def main() -> int:
     p.add_argument("--max-wait", type=float, default=None)
     p.add_argument("--json", action="store_true", help="full result, including the step log")
     p.set_defaults(func=cmd_update_status)
+    flow = sub.add_parser("flow", help="run a predefined flow (one approval for all its steps)")
+    fsub = flow.add_subparsers(dest="flow_cmd", required=True)
+    p = fsub.add_parser("run", help="request a flow and wait for it to finish")
+    p.add_argument("name")
+    p.add_argument("-p", "--param", action="append", default=[], metavar="KEY=VALUE")
+    p.add_argument("--reason", required=True, help="why this is needed; shown to the approver")
+    p.add_argument("--detach", action="store_true", help="print the flow ID and return immediately")
+    p.add_argument("--max-wait", type=float, default=None)
+    p.set_defaults(func=cmd_flow_run)
+    p = fsub.add_parser("status", help="show (or wait for) a flow")
+    p.add_argument("id")
+    p.add_argument("--wait", action="store_true")
+    p.add_argument("--max-wait", type=float, default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_flow_status)
     args = parser.parse_args()
     if not args.url:
         say("set APPROVAL_BROKER_URL or pass --url")

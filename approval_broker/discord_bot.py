@@ -2,6 +2,10 @@
 
 Approve opens a form asking for a TOTP code. Deny needs no code, since
 refusing is always safe. Replies to the approver are ephemeral.
+
+A flow is one message: every step and the failure path, approved with one code,
+then edited as the steps run. Abort needs no code, but asks for confirmation in a
+reply only the approver sees (Discord buttons can't be press-and-hold).
 """
 
 from __future__ import annotations
@@ -12,7 +16,9 @@ import logging
 
 import discord
 
-from .broker import Broker, DecisionError, Request, Status
+from .broker import (STEP_FAILED, STEP_OK, STEP_RUNNING, STEP_SKIPPED, STEP_UNCHANGED, Broker, DecisionError,
+                     FlowRun, Request, Status)
+from .flows import StepPlan
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +31,11 @@ COLORS = {
     Status.DENIED: discord.Color.dark_grey(),
     Status.EXPIRED: discord.Color.dark_grey(),
     Status.ERROR: discord.Color.red(),
+    Status.ABORTED: discord.Color.dark_red(),
 }
+ABORT_CONFIRM_SECONDS = 30
+STEP_MARK = {STEP_RUNNING: "⏳", STEP_OK: "✓", STEP_UNCHANGED: "=", STEP_FAILED: "✗", STEP_SKIPPED: "–"}
+REVERT_MARK = {"inverse": "↺", "none": "•", "transient": "•", "irreversible": "⚠", "own": "⚠"}
 
 
 def code_block(text: str, limit: int) -> str:
@@ -75,17 +85,75 @@ def render_embed(req: Request) -> discord.Embed:
     return embed
 
 
+def _step_line(n: int, step: StepPlan, steps_by_id: dict[str, int], status: str = "") -> str:
+    mark = STEP_MARK.get(status, " ")
+    line = f"{mark} {n:>2} {REVERT_MARK.get(step.revert.kind, ' ')} {step.summary()}"
+    if step.when_step:
+        line += f"   (only if step {steps_by_id[step.when_step]} exits {'/'.join(map(str, step.when_exit))})"
+    return line
+
+
+def render_flow_embed(run: FlowRun) -> discord.Embed:
+    plan = run.plan
+    numbers = {s.id: i for i, s in enumerate(plan.steps, 1)}
+    lines = [_step_line(numbers[s.id], s, numbers, run.steps[s.id]["status"] if run.status is not Status.PENDING else "")
+             for s in plan.steps]
+    if plan.revert_on_failure:
+        reverts = [f"{s.id}: {s.revert_plan.display if s.revert_plan else s.revert.kind}" for s in plan.steps
+                   if s.revert.kind not in ("none", "transient")]
+        lines.append("on failure: undo the completed steps, newest first" + (" (" + "; ".join(reverts) + ")" if reverts else ""))
+    elif plan.on_failure:
+        lines.append("on failure: " + "; ".join(s.summary() for s in plan.on_failure))
+    else:
+        lines.append("on failure: stop")
+    for f in run.failure_steps:
+        lines.append(f"{STEP_MARK.get(f['status'], ' ')}    {f['summary']}" + (f" - {f['note']}" if f.get("note") else ""))
+    lines.append("↺ revertible  • read-only or transient  ⚠ irreversible")
+    title = {Status.PENDING: "Flow request"}.get(run.status, "Flow")
+    if run.preapproved_by:
+        title = "Pre-approved flow"
+    embed = discord.Embed(
+        title=f"{title} {run.id}: {plan.flow}",
+        description=code_block("\n".join(lines), 3900),
+        color=COLORS[run.status],
+        timestamp=dt.datetime.fromtimestamp(run.created_at, dt.timezone.utc),
+    )
+    embed.add_field(name="Status", value=run.status.value.upper() + (" (abort requested)" if run.abort_requested_by and run.status not in (Status.ABORTED,) else ""), inline=True)
+    if plan.params:
+        embed.add_field(name="Params", value=code_block(" ".join(f"{k}={v}" for k, v in plan.params.items()), 500), inline=True)
+    embed.add_field(name="Locks", value=", ".join(f"`{t}`" for t in plan.targets) or "none", inline=True)
+    embed.add_field(name="Time limit", value=f"{plan.timeout_seconds // 60} min", inline=True)
+    embed.add_field(name="Fingerprint", value=f"`{plan.fingerprint}`", inline=True)
+    if run.status is Status.PENDING:
+        embed.add_field(name="Expires", value=f"<t:{int(run.expires_at)}:R>", inline=True)
+    embed.add_field(name="From", value=f"`{run.caller or run.client}`", inline=True)
+    if plan.irreversible_ok:
+        embed.add_field(name="⚠ Irreversible without a restore point, because", value=code_block(plan.irreversible_ok, 500), inline=False)
+    embed.add_field(name="Reason (written by the agent, not verified)", value=code_block(run.reason, 1000), inline=False)
+    if run.note and run.status is not Status.PENDING:
+        embed.add_field(name="Note", value=code_block(run.note, 1000), inline=False)
+    if run.preapproved_by:
+        embed.set_footer(text=f"Ran without a decision: pre-approved rule {run.preapproved_by} (read-only steps only).")
+    elif run.status is Status.PENDING:
+        embed.set_footer(text="One code approves every step above, including the failure path. Deny needs no code.")
+    else:
+        embed.set_footer(text="Abort lets the running step finish, then runs the failure path. It asks to confirm.")
+    return embed
+
+
 class TotpModal(discord.ui.Modal):
     code = discord.ui.TextInput(label="TOTP code", min_length=6, max_length=6, placeholder="123456")
 
-    def __init__(self, broker: Broker, request_id: str) -> None:
-        super().__init__(title=f"Approve request {request_id}"[:45], timeout=300)
+    def __init__(self, broker: Broker, request_id: str, flow: bool = False) -> None:
+        super().__init__(title=f"Approve {'flow' if flow else 'request'} {request_id}"[:45], timeout=300)
         self.broker = broker
         self.request_id = request_id
+        self.flow = flow
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
-            msg = self.broker.approve(self.request_id, interaction.user.id, str(self.code.value))
+            approve = self.broker.approve_flow if self.flow else self.broker.approve
+            msg = approve(self.request_id, interaction.user.id, str(self.code.value))
         except DecisionError as e:
             msg = str(e)
         await interaction.response.send_message(msg, ephemeral=True)
@@ -122,6 +190,89 @@ class DecisionView(discord.ui.View):
         except DecisionError as e:
             msg = str(e)
         await interaction.response.send_message(msg, ephemeral=True)
+
+
+class _ApproverView(discord.ui.View):
+    def __init__(self, broker: Broker, item_id: str, timeout: float | None = None) -> None:
+        super().__init__(timeout=timeout)
+        self.broker = broker
+        self.item_id = item_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id in self.broker.cfg.approver_user_ids:
+            return True
+        self.broker.audit.write("unauthorized_click", flow_id=self.item_id, user_id=interaction.user.id)
+        await interaction.response.send_message("You are not an approver for this broker.", ephemeral=True)
+        return False
+
+
+class FlowDecisionView(_ApproverView):
+    def __init__(self, broker: Broker, flow_id: str) -> None:
+        super().__init__(broker, flow_id)
+        approve = discord.ui.Button(label="Approve flow", style=discord.ButtonStyle.success, custom_id=f"ab:flow-approve:{flow_id}")
+        deny = discord.ui.Button(label="Deny", style=discord.ButtonStyle.danger, custom_id=f"ab:flow-deny:{flow_id}")
+        approve.callback = self._approve
+        deny.callback = self._deny
+        self.add_item(approve)
+        self.add_item(deny)
+
+    async def _approve(self, interaction: discord.Interaction) -> None:
+        if self.broker.guard.locked():
+            await interaction.response.send_message("Approvals are locked out after repeated bad codes.", ephemeral=True)
+            return
+        await interaction.response.send_modal(TotpModal(self.broker, self.item_id, flow=True))
+
+    async def _deny(self, interaction: discord.Interaction) -> None:
+        try:
+            msg = self.broker.deny_flow(self.item_id, interaction.user.id)
+        except DecisionError as e:
+            msg = str(e)
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class FlowRunningView(_ApproverView):
+    def __init__(self, broker: Broker, flow_id: str) -> None:
+        super().__init__(broker, flow_id)
+        abort = discord.ui.Button(label="Abort…", style=discord.ButtonStyle.danger, custom_id=f"ab:flow-abort:{flow_id}")
+        abort.callback = self._abort
+        self.add_item(abort)
+
+    async def _abort(self, interaction: discord.Interaction) -> None:
+        run = self.broker.flows.get(self.item_id)
+        then = "the failure path"
+        if run is not None and run.plan.revert_on_failure:
+            then = "undo the completed steps, newest first"
+        elif run is not None and run.plan.on_failure:
+            then = "; ".join(s.summary() for s in run.plan.on_failure)
+        await interaction.response.send_message(
+            f"Abort flow `{self.item_id}`? The running step finishes first. Then: {then}.\n"
+            f"(This confirmation expires in {ABORT_CONFIRM_SECONDS}s.)",
+            view=ConfirmAbortView(self.broker, self.item_id), ephemeral=True)
+
+
+class ConfirmAbortView(_ApproverView):
+    """The second click. Only the approver who pressed Abort sees it."""
+
+    def __init__(self, broker: Broker, flow_id: str) -> None:
+        super().__init__(broker, flow_id, timeout=ABORT_CONFIRM_SECONDS)
+        confirm = discord.ui.Button(label="Confirm abort", style=discord.ButtonStyle.danger)
+        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+        confirm.callback = self._confirm
+        cancel.callback = self._cancel
+        self.add_item(confirm)
+        self.add_item(cancel)
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        self.stop()
+        try:
+            msg = self.broker.abort_flow(self.item_id, interaction.user.id)
+        except DecisionError as e:
+            msg = str(e)
+        await interaction.response.edit_message(content=msg, view=None)
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="Not aborted.", view=None)
 
 
 class DiscordNotifier:
@@ -163,3 +314,30 @@ class DiscordNotifier:
             return
         view = DecisionView(self.broker, req.id) if req.status is Status.PENDING else None
         await msg.edit(embed=render_embed(req), view=view)
+
+    def _flow_view(self, run: FlowRun) -> discord.ui.View | None:
+        assert self.broker is not None
+        if run.status is Status.PENDING:
+            return FlowDecisionView(self.broker, run.id)
+        if run.status in (Status.APPROVED, Status.RUNNING) and run.abort_requested_by is None:
+            return FlowRunningView(self.broker, run.id)
+        return None
+
+    async def post_flow(self, run: FlowRun) -> None:
+        assert self.channel is not None
+        run.notify_ref = await self.channel.send(embed=render_flow_embed(run), view=self._flow_view(run))
+
+    async def update_flow(self, run: FlowRun) -> None:
+        msg = run.notify_ref
+        if msg is None:
+            return
+        await msg.edit(embed=render_flow_embed(run), view=self._flow_view(run))
+
+    async def announce_flow(self, run: FlowRun) -> None:
+        """A pre-approved (read-only) flow that ran: on record, sent silently."""
+        assert self.channel is not None
+        await self.channel.send(embed=render_flow_embed(run), silent=True)
+
+    async def notice(self, text: str) -> None:
+        assert self.channel is not None
+        await self.channel.send(code_block(text, 1900))

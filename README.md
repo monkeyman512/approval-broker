@@ -68,6 +68,7 @@ must fully match a regex:
 description = "Restart an allowed systemd service"
 argv = ["systemctl", "restart", "{service}"]
 run_as = "root"
+revert = "transient"            # required: what undoes it (see "Reverts")
 [actions.restart-service.params.service]
 pattern = "^(nginx|postgresql)\\.service$"
 ```
@@ -105,6 +106,7 @@ values** run without a decision:
 [actions.service-status]
 argv = ["/usr/local/lib/helpers/service-status", "{host}", "{unit}"]
 preapprovable = true            # the action's own opt-in: rules can only name actions marked like this
+revert = "none"                 # read-only: only these can be preapprovable
 [actions.service-status.params.host]
 pattern = "^(web-01|db-01)$"
 [actions.service-status.params.unit]
@@ -127,6 +129,141 @@ announce = "silent"             # default: posted to the channel without a notif
   (`policy.max_preapproved_per_hour`, default 120) and never count as pending.
 - `request-elevated list` shows the rules, so the agent knows which requests run at once.
 
+## Reverts
+
+Every action declares what undoes it (`revert` is required). The approval shows it, flows use it, and only
+`"none"` actions can be pre-approved.
+
+| `revert =` | Meaning |
+|---|---|
+| `"none"` | read-only |
+| `"transient"` | a brief change with nothing to undo afterwards (a restart, a reboot) |
+| `{action = "...", params = {...}}` | an inverse action; its params may only use this action's own params and literals |
+| `"irreversible"` | no action undoes it; take a restore point first |
+| `"own"` | undone by its own mechanism (the self-update's rollback) |
+
+Where it depends on a parameter, give it per value. A value that isn't listed, with no `default`, counts as
+irreversible:
+
+```toml
+[actions.service.revert]
+by = "op"
+stop = {action = "service", params = {op = "start", host = "{host}", unit = "{unit}"}}
+start = {action = "service", params = {op = "stop", host = "{host}", unit = "{unit}"}}
+restart = "transient"
+```
+
+Three more keys support flows:
+
+| Key | Meaning |
+|---|---|
+| `target = "{host}"` | what the action acts on; a running flow locks its targets |
+| `restore_point = true` | it makes a restore point (a snapshot) for its target |
+| `unchanged_exit = N` | exit N means it succeeded but changed nothing, so it isn't reverted |
+
+## Flows
+
+A flow is a reviewed sequence of existing actions, approved **once**. Claude picks a flow and fills in its
+parameters; it can't add, drop or reorder steps. Step parameters come only from the flow's parameters and
+literals, never from another step's output, so every command is known, shown and fingerprinted at approval time.
+
+```toml
+[flows.patch]
+description = "Restore point, install updates, reboot if needed, check health"
+timeout_minutes = 60
+[flows.patch.params.host]
+pattern = "^(web-01|db-01)$"
+
+[[flows.patch.steps]]
+id = "snapshot"
+action = "snapshot-create"              # restore_point = true, target = "{host}"
+params = {host = "{host}", label = "before-patch"}
+[[flows.patch.steps]]
+id = "install"
+action = "updates-install"              # revert = "irreversible": needs the restore point above
+params = {host = "{host}"}
+[[flows.patch.steps]]
+id = "need-reboot"
+action = "reboot-required"
+params = {host = "{host}"}
+ok_exit = [0, 10]                       # 10 = "a reboot is required"
+[[flows.patch.steps]]
+id = "reboot"
+action = "reboot"
+params = {host = "{host}"}
+when = {step = "need-reboot", exit = [10]}
+
+[[flows.patch.on_failure]]              # or: on_failure = "revert"
+id = "status"
+action = "status"
+params = {host = "{host}"}
+```
+
+**Running:**
+- Steps run in order and stop at the first failure (an exit code outside `ok_exit`, which defaults to `[0]`).
+- `when` tests only an earlier step's exit code.
+- **`on_failure`** is either a list of steps run in order (best effort), or `"revert"`. With `"revert"`, the
+  reverts of the steps that changed something run, newest first. Reverting stops at a step that can't be
+  reverted, and the restore point is kept.
+- **Restore points:** a flow with an irreversible step on a target is refused unless an earlier step makes a
+  restore point for that target, or the flow says why that's acceptable (`irreversible_ok = "..."`, shown in
+  the approval).
+
+**Discord:**
+- The approval message lists every step, its revert marker (↺ revertible, • read-only or transient,
+  ⚠ irreversible) and the failure path.
+- One code approves the lot. The message is edited as the steps run.
+- **Abort** asks for confirmation in a reply only you see. The running step finishes first (killing an apt
+  run midway is worse), then the failure path runs.
+
+**Safety:**
+- **Locks:** a running flow locks its targets. Other requests that change one are refused until it ends;
+  read-only ones still run. One flow runs at a time, and the broker refuses to update itself while one runs.
+- **Restarts:** a broker restart mid-flow doesn't resume anything. A small journal in
+  `state_dir/flows/` makes it report, at the next start, which steps ran and that the failure path didn't.
+- **Pre-approval:** a flow can be pre-approved (`[[preapproved]]` with `flow = "..."`) only if every step is
+  pre-approvable, which means read-only.
+
+```sh
+request-elevated flow run patch -p host=web-01 --reason "..."   # 0 done, 1 stopped (failure path ran), 77/78
+request-elevated flow status <id> --wait
+```
+
+## Callers: who may ask
+
+Without `[callers]`, any client that reaches the port (and has the optional `api_token`) may use everything,
+as before v0.4. With it, each agent host is named, and each action, flow and pre-approval rule says who may
+use it. A request from anyone else is refused before anyone is asked.
+
+```toml
+[policy]
+default_callers = ["agent-a"]          # for actions, flows and rules that don't name their own
+
+[callers.agent-a]
+addresses = ["192.0.2.10"]              # requests must come from here...
+require_token = true                    # ...and carry this caller's token (its SHA-256 is in the secrets file)
+
+[actions.open-window]
+flow_only = true                        # nobody may request it alone; only flows (which close it again) use it
+
+[actions.restart-service]
+callers = ["agent-a", "agent-b"]
+lease_callers = ["agent-a"]            # for leases (planned); must be a subset of callers
+```
+
+**Tokens:**
+- `approval-broker gen-caller-token agent-a` prints a token for the agent host and the line for the secrets
+  file (`[caller_tokens]`, the hash only). The broker refuses to start if a caller that requires a token has
+  none.
+- `require_token = false` identifies a caller by its address alone. That's useful while rolling out, but
+  weaker: inside a VLAN another machine can borrow an address.
+
+**What each caller sees:**
+- `request-elevated list` shows each caller only what it may use.
+- A caller sees only its own requests and flows.
+- Loopback (the broker host itself) may read the full action list, which is what the self-update health check
+  does, but may not submit anything.
+
 ## Self-update
 
 The agent can also ask the broker to update itself (`self-update` action). The approver approves
@@ -145,11 +282,14 @@ request-elevated run --raw --reason "read SMART data" -- smartctl -a /dev/sda
 request-elevated run --detach --action apt-upgrade --reason "..."   # prints ID
 request-elevated status <id> --wait
 request-elevated update-status <update-id> --wait  # follow a self-update through the restart
+request-elevated flow run <flow> -p key=value --reason "..."
+request-elevated flow status <id> --wait
 ```
 
 `run` waits for your decision, prints the command's stdout and stderr, and exits
 with the command's own exit code. Other exit codes: 77 denied, 78 expired,
-65 rejected, 69 broker unavailable, 70 the command failed to start or timed out.
+65 rejected, 66 this caller may not use it, 69 broker unavailable (or a wrong
+token), 70 the command failed to start or timed out.
 
 See `docs/claude-usage.md` for text to put in the agent's instructions.
 
@@ -157,18 +297,20 @@ See `docs/claude-usage.md` for text to put in the agent's instructions.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/v1/actions` | actions, pre-approval rules and policy summary |
+| GET | `/v1/actions` | what this caller may use: actions, flows, pre-approval rules, policy summary |
 | POST | `/v1/requests` | `{"action": "...", "params": {...}, "reason": "..."}` or `{"argv": [...], "reason": "..."}` |
 | GET | `/v1/requests/{id}?wait=N` | long-poll up to 55s for a status change |
+| POST | `/v1/flows` | `{"flow": "...", "params": {...}, "reason": "..."}` |
+| GET | `/v1/flows/{id}?wait=N` | long-poll for the next step, or the end |
 | GET | `/v1/updates/{id or latest}?wait=N` | self-update results (read-only) |
 
-An optional bearer token (`api_token`) limits who can *submit* requests. Nothing
-in the API can approve anything.
+Who may ask is decided by `[callers]` (address plus token), or, without it, the
+optional shared `api_token`. Nothing in the API can approve anything.
 
 ## Limitations
 
 - Requests are kept in memory. A restart ends pending requests, and the client
-  sees an error.
+  sees an error. A flow running at a restart is reported, not resumed.
 - The untrusted-path check is a heuristic. It inspects arguments that look like
   paths (including `--opt=/path` forms). It can't see paths an approved program
   decides to read on its own, such as config files in the agent's home
