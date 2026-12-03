@@ -231,6 +231,45 @@ request-elevated flow run patch -p host=web-01 --reason "..."   # 0 done, 1 stop
 request-elevated flow status <id> --wait
 ```
 
+## Gates: pause for the agent's answer
+
+A flow can pause and wait for the agent: for example, change a config, let the agent run its own tests, then
+keep or revert. The agent can only pick one of the declared choices; every path is in the plan you approved.
+
+```toml
+[[flows.try-config.steps]]
+id = "evaluate"
+gate = {prompt = "Run the eval set, then keep or revert.", choices = ["keep", "revert"],
+        timeout_minutes = 45, on_timeout = "revert",         # no answer in time: the safe choice
+        review = {keep = "block-allow"}, review_minutes = 10} # how the agent's answer is reviewed
+[[flows.try-config.steps]]
+id = "restore"
+action = "restore-config"
+when = {gate = "evaluate", choice = ["revert"]}
+```
+
+**Answers:**
+- Without an answer before `timeout_minutes`, the flow takes `on_timeout`. Usually that's the safe choice
+  ("commit confirmed"): if the agent disappears, the system goes back to a known state.
+- The agent answers with `request-elevated flow answer <id> --gate evaluate --choice keep --reason "..."`.
+  While a flow waits for it, `flow run` and `flow status --wait` exit with **4** and print how to answer.
+- You can also answer with the buttons on the flow's message.
+
+**Each choice has a review mode** for the agent's answer:
+
+| Mode | What happens |
+|---|---|
+| `none` | Shown and logged; the flow goes on at once. The default for `on_timeout`'s choice. |
+| `block-allow` | Shown with **Allow** / **Deny…**; it goes ahead after `review_minutes` unless you deny it. The default for other choices (`policy.gate_review`, `policy.gate_review_minutes` = 5). |
+| `block-deny` | Shown with **Allow** / **Deny…**; it goes ahead only if you allow it in time. |
+
+**Also:**
+- A denied answer takes `on_timeout`, so the flow never stops halfway.
+- Choosing a choice and Deny ask for confirmation, like Abort. No code is needed: every choice was in the plan
+  you approved.
+- Time spent waiting at a gate doesn't count against the flow's `timeout_minutes`.
+- Flows with gates can't be pre-approved, and a failure path can't contain a gate.
+
 ## Callers: who may ask
 
 Without `[callers]`, any client that reaches the port (and has the optional `api_token`) may use everything,
@@ -286,6 +325,7 @@ request-elevated status <id> --wait
 request-elevated update-status <update-id> --wait  # follow a self-update through the restart
 request-elevated flow run <flow> -p key=value --reason "..."
 request-elevated flow status <id> --wait
+request-elevated flow answer <id> --gate <gate> --choice <choice> --reason "..."
 ```
 
 `run` waits for your decision, prints the command's stdout and stderr, and exits
@@ -303,7 +343,8 @@ See `docs/claude-usage.md` for text to put in the agent's instructions.
 | POST | `/v1/requests` | `{"action": "...", "params": {...}, "reason": "..."}` or `{"argv": [...], "reason": "..."}` |
 | GET | `/v1/requests/{id}?wait=N` | long-poll up to 55s for a status change |
 | POST | `/v1/flows` | `{"flow": "...", "params": {...}, "reason": "..."}` |
-| GET | `/v1/flows/{id}?wait=N` | long-poll for the next step, or the end |
+| GET | `/v1/flows/{id}?wait=N` | long-poll for the next step, a pause, or the end |
+| POST | `/v1/flows/{id}/answer` | `{"gate": "...", "choice": "...", "reason": "..."}` (the agent's answer at a pause) |
 | GET | `/v1/updates/{id or latest}?wait=N` | self-update results (read-only) |
 
 Who may ask is decided by `[callers]` (address plus token), or, without it, the

@@ -12,15 +12,15 @@ import json
 from dataclasses import dataclass
 
 from .commands import MAX_PARAM_CHARS, CommandPlan, RequestError, plan_action
-from .config import PLACEHOLDER_RE, ActionSpec, Config, FlowStepSpec, Revert, restore_point_problems
+from .config import PLACEHOLDER_RE, ActionSpec, Config, FlowStepSpec, GateSpec, Revert, restore_point_problems
 
 
 @dataclass(frozen=True)
 class StepPlan:
     id: str
-    action: str
+    action: str  # "" for a gate
     params: dict[str, str]
-    plan: CommandPlan
+    plan: CommandPlan | None  # None for a gate
     ok_exit: tuple[int, ...]
     when_step: str
     when_exit: tuple[int, ...]
@@ -28,13 +28,25 @@ class StepPlan:
     revert_plan: CommandPlan | None  # the inverse, ready to run, when revert.kind == "inverse"
     target: str
     unchanged_exit: int | None
+    gate: GateSpec | None = None
+    when_gate: str = ""
+    when_choice: tuple[str, ...] = ()
 
     def summary(self) -> str:
+        if self.gate is not None:
+            g = self.gate
+            return (f"pause: {g.prompt or 'answer'} ({' | '.join(g.choices)}; "
+                    f"{g.on_timeout} after {g.timeout_seconds // 60} min without an answer)")
         return f"{self.action} " + " ".join(f"{k}={v}" for k, v in self.params.items())
 
     def digest(self) -> dict:
-        return {"id": self.id, "fp": self.plan.fingerprint, "ok": self.ok_exit, "when": [self.when_step, self.when_exit],
-                "revert": self.revert_plan.fingerprint if self.revert_plan else self.revert.kind}
+        d = {"id": self.id, "fp": self.plan.fingerprint if self.plan else None, "ok": self.ok_exit,
+             "when": [self.when_step, self.when_exit, self.when_gate, self.when_choice],
+             "revert": self.revert_plan.fingerprint if self.revert_plan else self.revert.kind}
+        if self.gate is not None:
+            g = self.gate
+            d["gate"] = [g.prompt, g.choices, g.timeout_seconds, g.on_timeout, sorted(g.review.items()), g.review_seconds]
+        return d
 
 
 @dataclass(frozen=True)
@@ -65,10 +77,17 @@ class FlowPlan:
 
     def view(self) -> dict:
         def step(s: StepPlan) -> dict:
-            return {"id": s.id, "action": s.action, "params": s.params, "command": s.plan.display,
-                    "ok_exit": list(s.ok_exit), "when": {"step": s.when_step, "exit": list(s.when_exit)} if s.when_step else None,
-                    "revert": s.revert.kind, "revert_command": s.revert_plan.display if s.revert_plan else None,
-                    "target": s.target}
+            when = ({"step": s.when_step, "exit": list(s.when_exit)} if s.when_step else
+                    {"gate": s.when_gate, "choice": list(s.when_choice)} if s.when_gate else None)
+            out = {"id": s.id, "action": s.action, "params": s.params, "command": s.plan.display if s.plan else None,
+                   "ok_exit": list(s.ok_exit), "when": when,
+                   "revert": s.revert.kind, "revert_command": s.revert_plan.display if s.revert_plan else None,
+                   "target": s.target}
+            if s.gate is not None:
+                g = s.gate
+                out["gate"] = {"prompt": g.prompt, "choices": list(g.choices), "timeout_seconds": g.timeout_seconds,
+                               "on_timeout": g.on_timeout, "review": g.review, "review_seconds": g.review_seconds}
+            return out
         return {"flow": self.flow, "params": self.params, "steps": [step(s) for s in self.steps],
                 "on_failure": "revert" if self.revert_on_failure else [step(s) for s in self.on_failure],
                 "timeout_seconds": self.timeout_seconds, "targets": list(self.targets),
@@ -80,6 +99,9 @@ def _render(template: str, values: dict[str, str]) -> str:
 
 
 def _plan_step(cfg: Config, s: FlowStepSpec, values: dict[str, str]) -> StepPlan:
+    if s.gate is not None:
+        return StepPlan(s.id, "", {}, None, (0,), s.when_step, s.when_exit, Revert("none"), None, "", None,
+                        s.gate, s.when_gate, s.when_choice)
     spec: ActionSpec = cfg.actions[s.action]
     params = {k: _render(v, values) for k, v in s.params.items()}
     try:
@@ -94,7 +116,7 @@ def _plan_step(cfg: Config, s: FlowStepSpec, values: dict[str, str]) -> StepPlan
         except RequestError as e:
             raise RequestError(f"step {s.id}: its revert: {e}") from None
     return StepPlan(s.id, s.action, params, plan, s.ok_exit, s.when_step, s.when_exit, revert, revert_plan,
-                    _render(spec.target, params), spec.unchanged_exit)
+                    _render(spec.target, params), spec.unchanged_exit, None, s.when_gate, s.when_choice)
 
 
 def plan_flow(cfg: Config, name: str, params: dict) -> FlowPlan:
@@ -118,7 +140,8 @@ def plan_flow(cfg: Config, name: str, params: dict) -> FlowPlan:
     failure = tuple(_plan_step(cfg, s, values) for s in flow.on_failure)
     if not flow.irreversible_ok:
         # Now every revert is known, including per-value ones the config check couldn't see.
-        problems = restore_point_problems([(s.id, cfg.actions[s.action], s.target, s.revert) for s in steps])
+        problems = restore_point_problems([(s.id, cfg.actions[s.action], s.target, s.revert) for s in steps
+                                           if s.gate is None])
         if problems:
             raise RequestError(f"flow {name}: {problems[0]}")
     return FlowPlan(name, flow.description, values, steps, failure, flow.revert_on_failure, flow.timeout_seconds,

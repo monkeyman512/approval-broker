@@ -157,3 +157,10 @@ description = "full SHA of the config commit (a merge commit on main)"
 # id = "check"
 # action = "service-status"
 # params = {service = "nginx.service"}
+
+# A pause for the agent's answer (README: "Gates"): it picks one choice; without an answer
+# in time the flow takes on_timeout. Later steps test the choice with
+# when = {gate = "<id>", choice = [...]}.
+# [[flows.restart-and-check.steps]]
+# id = "confirm"
+# gate = {prompt = "Is the site working?", choices = ["ok", "restart-again"], on_timeout = "ok"}
