@@ -372,7 +372,8 @@ class Broker:
             log.exception("execution of %s crashed", req.id)
             result = executor.ExecResult(None, "", "", False, 0.0, f"broker error: {e}")
         req.result = result
-        status = Status.SUCCEEDED if result.exit_code == 0 and not result.error else Status.FAILED
+        ok = self.cfg.actions[req.plan.action].ok_exit if req.plan.kind == "action" else (0,)
+        status = Status.SUCCEEDED if result.exit_code in ok and not result.error else Status.FAILED
         self._finish(req, status, note=result.error)
 
     def _finish(self, req: Request, status: Status, note: str = "") -> None:
@@ -596,7 +597,14 @@ class Broker:
         first. Best effort: a failing failure step doesn't stop the others, except that reverting stops at a
         step that can't be reverted."""
         todo: list[tuple[str, str, CommandPlan | None, str]] = []  # (id, summary, plan, why not run)
-        if run.plan.revert_on_failure:
+        failed = next((s for s in run.plan.steps if s.id == run.failed_step), None)
+        if run.plan.revert_on_failure and failed is not None and failed.revert.kind in ("irreversible", "own"):
+            # It may have changed things before it failed (a half-done upgrade). Undoing earlier steps could
+            # remove the very restore point taken for it, so nothing is reverted.
+            todo.append((f"revert-{failed.id}", f"revert {failed.id}", None,
+                         f"{failed.action} failed and can't be reverted ({failed.revert.kind}); it may have changed "
+                         "things before failing, so nothing earlier is undone and any restore point is kept"))
+        elif run.plan.revert_on_failure:
             for step in reversed(changed):
                 kind = step.revert.kind
                 if kind in ("none", "transient"):

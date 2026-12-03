@@ -34,6 +34,15 @@ revert = "none"
 [actions.exit.params.code]
 pattern = "^[0-9]{{1,3}}$"
 
+[actions.needs-reboot]
+description = "Exit 10 when a reboot is required (a success, not a failure)"
+argv = ["sh", "-c", "echo reboot check; exit {{code}}"]
+timeout_seconds = 5
+revert = "none"
+ok_exit = [0, 10]
+[actions.needs-reboot.params.code]
+pattern = "^[0-9]{{1,2}}$"
+
 [actions.svc]
 description = "A service operation"
 argv = ["echo", "svc", "{{op}}", "{{host}}", "{{unit}}"]
@@ -207,6 +216,26 @@ id = "cleanup"
 action = "echo"
 params = {word = "cleanup"}
 
+[flows.upgrade]
+description = "Restore point, then an upgrade that may fail partway"
+on_failure = "revert"
+[flows.upgrade.params.host]
+pattern = "^[a-z0-9-]+$"
+[flows.upgrade.params.code]
+pattern = "^[0-9]$"
+[[flows.upgrade.steps]]
+id = "snapshot"
+action = "snap"
+params = {host = "{host}"}
+[[flows.upgrade.steps]]
+id = "install"
+action = "install"
+params = {host = "{host}", code = "{code}"}
+[[flows.upgrade.steps]]
+id = "reboot-check"
+action = "needs-reboot"
+params = {code = "10"}
+
 [flows.look]
 description = "Read-only sweep"
 [flows.look.params.host]
@@ -276,6 +305,8 @@ class RevertConfigTests(unittest.TestCase):
             ('revert = "none"\nrevrt = "none"\n', "unknown keys"),
             ('revert = "none"\nrestore_point = true\n', "restore_point needs a target"),
             ('revert = "none"\ntarget = "{b}"\n', "target may only use its parameters"),
+            ('revert = "none"\nok_exit = []\n', "ok_exit must be a non-empty list"),
+            ('revert = "none"\nok_exit = [256]\n', "ok_exit must be a non-empty list"),
         ]
         for extra, why in cases:
             with self.subTest(why):
@@ -293,7 +324,7 @@ class RevertConfigTests(unittest.TestCase):
 class FlowConfigTests(unittest.TestCase):
     def test_valid_flows(self):
         cfg, _ = load(FLOWS)
-        self.assertEqual(sorted(cfg.flows), ["look", "patch", "slow", "swap"])
+        self.assertEqual(sorted(cfg.flows), ["look", "patch", "slow", "swap", "upgrade"])
         self.assertTrue(cfg.flows["swap"].revert_on_failure)
         self.assertEqual([s.id for s in cfg.flows["patch"].on_failure], ["report"])
         self.assertEqual(cfg.preapproved[0].kind, "flow")
@@ -433,6 +464,28 @@ class FlowBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(undone[2][:2], ("revert-install", "skipped"))
         self.assertIn("can't be reverted (irreversible)", undone[2][2])
         self.assertEqual(len(undone), 3)
+
+    async def test_a_failed_irreversible_step_keeps_the_restore_point(self):
+        """The upgrade may have changed things before failing: undoing the snapshot would remove the way back."""
+        run = await self.run_flow("upgrade", host="gpu-01", code="1")
+        self.assertEqual(run.status, Status.FAILED)
+        self.assertEqual(len(run.failure_steps), 1)
+        f = run.failure_steps[0]
+        self.assertEqual((f["id"], f["status"]), ("revert-install", "skipped"))
+        self.assertIn("nothing earlier is undone and any restore point is kept", f["note"])
+
+    async def test_action_ok_exit(self):
+        """A step inherits its action's ok_exit: exit 10 ("reboot required") is a success."""
+        run = await self.run_flow("upgrade", host="gpu-01", code="0")
+        self.assertEqual(run.status, Status.SUCCEEDED, run.note)
+        self.assertEqual(run.steps["reboot-check"]["result"].exit_code, 10)
+        for code, status in (("10", Status.SUCCEEDED), ("0", Status.SUCCEEDED), ("1", Status.FAILED)):
+            with self.subTest(code=code):
+                req = await self.broker.submit({"action": "needs-reboot", "params": {"code": code}, "reason": "r"}, "c")
+                self.now[0] += 31  # a fresh TOTP window for each approval
+                self.broker.approve(req.id, APPROVER, totp(KEY, self.now[0]))
+                await self.broker.drain()
+                self.assertEqual(req.status, status)
 
     async def test_succeeding_flow_reverts_nothing(self):
         run = await self.run_flow("swap", host="gpu-01", code="0")

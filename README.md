@@ -153,10 +153,11 @@ start = {action = "service", params = {op = "stop", host = "{host}", unit = "{un
 restart = "transient"
 ```
 
-Three more keys support flows:
+Four more keys support flows:
 
 | Key | Meaning |
 |---|---|
+| `ok_exit = [0, 10]` | exit codes that count as success (default `[0]`), e.g. 10 = "a reboot is required"; flow steps inherit it |
 | `target = "{host}"` | what the action acts on; a running flow locks its targets |
 | `restore_point = true` | it makes a restore point (a snapshot) for its target |
 | `unchanged_exit = N` | exit N means it succeeded but changed nothing, so it isn't reverted |
@@ -204,7 +205,8 @@ params = {host = "{host}"}
 - `when` tests only an earlier step's exit code.
 - **`on_failure`** is either a list of steps run in order (best effort), or `"revert"`. With `"revert"`, the
   reverts of the steps that changed something run, newest first. Reverting stops at a step that can't be
-  reverted, and the restore point is kept.
+  reverted, and the restore point is kept. If the step that *failed* can't be reverted, nothing is undone at
+  all: it may have changed things before failing, and its restore point is the way back.
 - **Restore points:** a flow with an irreversible step on a target is refused unless an earlier step makes a
   restore point for that target, or the flow says why that's acceptable (`irreversible_ok = "..."`, shown in
   the approval).
