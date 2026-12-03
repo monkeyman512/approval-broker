@@ -94,6 +94,7 @@ class ActionSpec:
     target: str = ""  # template naming what it acts on (e.g. "{guest}"): flow locks and the restore-point rule
     restore_point: bool = False  # it creates a restore point (a snapshot) for its target
     unchanged_exit: int | None = None  # this exit code means "succeeded, changed nothing" (its revert is skipped)
+    ok_exit: tuple[int, ...] = (0,)  # exit codes that count as success (e.g. 10 = "a reboot is required")
     flow_only: bool = False  # only usable as a step of a flow, never requested on its own
     callers: tuple[str, ...] | None = None  # who may request it; None = no caller model (any client)
     lease_callers: tuple[str, ...] = ()  # who may use it under a lease (not built yet; a subset of callers)
@@ -229,7 +230,7 @@ def _str(table: dict, key: str, default: str | None = None) -> str:
 
 
 ACTION_KEYS = {"description", "argv", "params", "run_as", "cwd", "timeout_seconds", "preapprovable", "revert",
-               "target", "restore_point", "unchanged_exit", "flow_only", "callers", "lease_callers"}
+               "target", "restore_point", "unchanged_exit", "ok_exit", "flow_only", "callers", "lease_callers"}
 
 
 def _placeholders(text: str) -> set[str]:
@@ -339,6 +340,10 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
         raise ConfigError(f"action {name}: restore_point needs a target (what it makes a restore point for)")
     if flags["flow_only"] and preapprovable:
         raise ConfigError(f"action {name}: a flow_only action can't be preapprovable")
+    ok_exit = table.get("ok_exit", [0])
+    if not isinstance(ok_exit, list) or not ok_exit or not all(
+            isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 256 for c in ok_exit):
+        raise ConfigError(f"action {name}: ok_exit must be a non-empty list of exit codes (0-255)")
     unchanged = table.get("unchanged_exit")
     if unchanged is not None and (not isinstance(unchanged, int) or isinstance(unchanged, bool) or not 0 < unchanged < 256):
         raise ConfigError(f"action {name}: unchanged_exit must be an exit code from 1 to 255")
@@ -355,6 +360,7 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
         target=target,
         restore_point=flags["restore_point"],
         unchanged_exit=unchanged,
+        ok_exit=tuple(ok_exit),
         flow_only=flags["flow_only"],
         callers=_names(f"action {name}: callers", table["callers"]) if "callers" in table else None,
         lease_callers=_names(f"action {name}: lease_callers", table["lease_callers"]) if "lease_callers" in table else (),
@@ -454,7 +460,7 @@ def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str,
             raise ConfigError(f"{where}: {k}={v!r} may only use the flow's params ({sorted(fparams)})")
         if not _placeholders(v) and not spec.params[k].pattern.fullmatch(v):
             raise ConfigError(f"{where}: {k}={v!r} doesn't match {spec.name}'s pattern")
-    ok = t.get("ok_exit", [0])
+    ok = t.get("ok_exit", list(spec.ok_exit))  # default: what the action itself counts as success
     if not isinstance(ok, list) or not ok or not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 256 for c in ok):
         raise ConfigError(f"{where}: ok_exit must be a non-empty list of exit codes")
     when_step, when_exit = "", ()
