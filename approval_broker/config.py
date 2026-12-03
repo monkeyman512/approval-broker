@@ -114,14 +114,36 @@ class Caller:
     require_token: bool = True
 
 
+REVIEW_MODES = ("none", "block-allow", "block-deny")
+
+
+@dataclass(frozen=True)
+class GateSpec:
+    """A pause in a flow: Claude (or the approver) picks one of the declared choices. Later steps test the
+    choice with `when = {gate, choice}`. With no answer in time, on_timeout is taken (usually the safe one).
+    A choice's review mode decides whether Claude's answer waits for the approver:
+    none = shown and logged only; block-allow = goes ahead after review_seconds unless denied;
+    block-deny = goes ahead only if allowed within review_seconds. A denied answer takes on_timeout."""
+
+    prompt: str
+    choices: tuple[str, ...]
+    timeout_seconds: int
+    on_timeout: str
+    review: dict[str, str]  # every choice -> its review mode
+    review_seconds: int
+
+
 @dataclass(frozen=True)
 class FlowStepSpec:
     id: str
-    action: str
+    action: str  # "" for a gate
     params: dict[str, str]  # templates over the flow's parameters
     ok_exit: tuple[int, ...] = (0,)
     when_step: str = ""  # run only if this earlier step ran and exited with one of when_exit
     when_exit: tuple[int, ...] = ()
+    gate: GateSpec | None = None
+    when_gate: str = ""  # run only if this earlier gate's choice is one of when_choice
+    when_choice: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -182,6 +204,8 @@ class Policy:
     max_preapproved_per_hour: int = 120
     untrusted_paths: tuple[str, ...] = tuple(DEFAULT_UNTRUSTED_PATHS)
     default_callers: tuple[str, ...] = ()  # callers of actions, flows and rules that don't name their own
+    gate_review: str = "block-allow"  # review mode of a gate choice that doesn't set one (except on_timeout's)
+    gate_review_minutes: int = 5
 
 
 @dataclass(frozen=True)
@@ -434,14 +458,69 @@ def _render(template: str, values: dict[str, str]) -> str:
     return PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], template)
 
 
+def _parse_when(where: str, w, earlier: list[FlowStepSpec]) -> tuple[str, tuple[int, ...], str, tuple[str, ...]]:
+    if isinstance(w, dict) and set(w) == {"gate", "choice"}:
+        gate = next((e for e in earlier if e.id == w["gate"] and e.gate is not None), None)
+        if gate is None:
+            raise ConfigError(f"{where}: when.gate must name an earlier gate")
+        ch = w["choice"]
+        if not isinstance(ch, list) or not ch or not set(ch) <= set(gate.gate.choices):
+            raise ConfigError(f"{where}: when.choice must be a non-empty list of {gate.id}'s choices {list(gate.gate.choices)}")
+        return "", (), gate.id, tuple(ch)
+    if not isinstance(w, dict) or set(w) != {"step", "exit"}:
+        raise ConfigError(f"{where}: when must be {{step = <earlier step id>, exit = [codes]}} or {{gate = <earlier gate>, choice = [...]}}")
+    if w["step"] not in {e.id for e in earlier if e.gate is None}:
+        raise ConfigError(f"{where}: when.step must name an earlier (non-gate) step")
+    ex = w["exit"]
+    if not isinstance(ex, list) or not ex or not all(isinstance(c, int) and not isinstance(c, bool) for c in ex):
+        raise ConfigError(f"{where}: when.exit must be a non-empty list of exit codes")
+    return w["step"], tuple(ex), "", ()
+
+
+def _parse_gate(where: str, g, policy: "Policy") -> GateSpec:
+    if not isinstance(g, dict):
+        raise ConfigError(f"{where}: gate must be a table")
+    unknown = set(g) - {"prompt", "choices", "timeout_minutes", "on_timeout", "review", "review_minutes"}
+    if unknown:
+        raise ConfigError(f"{where}: unknown keys in gate: {sorted(unknown)}")
+    choices = g.get("choices")
+    if (not isinstance(choices, list) or not choices or len(set(choices)) != len(choices)
+            or not all(isinstance(c, str) and NAME_RE.match(c) for c in choices)):
+        raise ConfigError(f"{where}: gate.choices must be a list of distinct names")
+    on_timeout = g.get("on_timeout")
+    if on_timeout not in choices:
+        raise ConfigError(f"{where}: gate.on_timeout must be one of its choices (what happens without an answer)")
+    review = g.get("review", {})
+    if not isinstance(review, dict) or not set(review) <= set(choices) or not all(m in REVIEW_MODES for m in review.values()):
+        raise ConfigError(f"{where}: gate.review maps choices to one of {REVIEW_MODES}")
+    modes = {c: review.get(c, "none" if c == on_timeout else policy.gate_review) for c in choices}
+    return GateSpec(
+        prompt=_str(g, "prompt", ""),
+        choices=tuple(choices),
+        timeout_seconds=_int(g, "timeout_minutes", 30, 1) * 60,
+        on_timeout=on_timeout,
+        review=modes,
+        review_seconds=_int(g, "review_minutes", policy.gate_review_minutes, 1) * 60,
+    )
+
+
 def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str, ParamSpec],
-                earlier: list[FlowStepSpec], failure: bool) -> FlowStepSpec:
+                earlier: list[FlowStepSpec], failure: bool, policy: "Policy | None" = None) -> FlowStepSpec:
     if not isinstance(t, dict):
         raise ConfigError(f"flow {flow}: steps must be tables")
     sid = t.get("id")
     where = f"flow {flow}, step {sid!r}"
     if not isinstance(sid, str) or not NAME_RE.match(sid):
         raise ConfigError(f"{where}: id must match {NAME_RE.pattern}")
+    if "gate" in t:
+        if failure:
+            raise ConfigError(f"{where}: a failure path can't wait for answers")
+        unknown = set(t) - {"id", "gate", "when"}
+        if unknown:
+            raise ConfigError(f"{where}: a gate step has no {sorted(unknown)}")
+        gate = _parse_gate(where, t["gate"], policy or Policy())
+        when = _parse_when(where, t["when"], earlier) if "when" in t else ("", (), "", ())
+        return FlowStepSpec(sid, "", {}, (0,), when[0], when[1], gate, when[2], when[3])
     unknown = set(t) - ({"id", "action", "params", "ok_exit"} | (set() if failure else {"when"}))
     if unknown:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
@@ -463,18 +542,8 @@ def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str,
     ok = t.get("ok_exit", list(spec.ok_exit))  # default: what the action itself counts as success
     if not isinstance(ok, list) or not ok or not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 256 for c in ok):
         raise ConfigError(f"{where}: ok_exit must be a non-empty list of exit codes")
-    when_step, when_exit = "", ()
-    if "when" in t:
-        w = t["when"]
-        if not isinstance(w, dict) or set(w) != {"step", "exit"}:
-            raise ConfigError(f"{where}: when must be {{step = <earlier step id>, exit = [codes]}}")
-        if w["step"] not in {e.id for e in earlier}:
-            raise ConfigError(f"{where}: when.step must name an earlier step")
-        ex = w["exit"]
-        if not isinstance(ex, list) or not ex or not all(isinstance(c, int) and not isinstance(c, bool) for c in ex):
-            raise ConfigError(f"{where}: when.exit must be a non-empty list of exit codes")
-        when_step, when_exit = w["step"], tuple(ex)
-    return FlowStepSpec(sid, spec.name, dict(params), tuple(ok), when_step, when_exit)
+    when = _parse_when(where, t["when"], earlier) if "when" in t else ("", (), "", ())
+    return FlowStepSpec(sid, spec.name, dict(params), tuple(ok), when[0], when[1], None, when[2], when[3])
 
 
 def restore_point_problems(steps: list[tuple[str, ActionSpec, str, Revert | None]]) -> list[str]:
@@ -491,7 +560,7 @@ def restore_point_problems(steps: list[tuple[str, ActionSpec, str, Revert | None
 
 
 def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str, Caller],
-                default_callers: tuple[str, ...]) -> FlowSpec:
+                default_callers: tuple[str, ...], policy: "Policy | None" = None) -> FlowSpec:
     where = f"flow {name}"
     if not NAME_RE.match(name) or not isinstance(t, dict):
         raise ConfigError(f"{where}: the name must match {NAME_RE.pattern} and it must be a table")
@@ -511,7 +580,7 @@ def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str,
         raise ConfigError(f"{where}: steps must be a non-empty array of tables ([[flows.{name}.steps]])")
     steps: list[FlowStepSpec] = []
     for st in raw_steps:
-        steps.append(_parse_step(name, st, actions, fparams, steps, failure=False))
+        steps.append(_parse_step(name, st, actions, fparams, steps, failure=False, policy=policy))
     of = t.get("on_failure", [])
     revert_on_failure = of == "revert"
     failure: list[FlowStepSpec] = []
@@ -531,6 +600,8 @@ def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str,
         # Where the kind is known without the values, check now; per-value reverts are checked per request.
         known = []
         for s in steps:
+            if s.gate is not None:
+                continue
             spec = actions[s.action]
             target = _render(spec.target, s.params)  # symbolic: in terms of the flow's params
             known.append((s.id, spec, target, spec.revert.simple))
@@ -581,6 +652,9 @@ def _parse_preapproved(items, actions: dict[str, ActionSpec], flows: dict[str, F
             if spec is None:
                 raise ConfigError(f"preapproved rule {name}: no flow {t['flow']!r}")
             for s in spec.steps + spec.on_failure:
+                if s.gate is not None:
+                    raise ConfigError(f"preapproved rule {name}: flow {spec.name} waits for answers (gate {s.id}); "
+                                      "it can't be pre-approved")
                 a = actions[s.action]
                 if not a.preapprovable:
                     raise ConfigError(f"preapproved rule {name}: step {s.id} of flow {spec.name} uses {a.name}, "
@@ -648,7 +722,11 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         raise ConfigError("policy.default_callers needs [callers.<name>] tables")
     if set(default_callers) - set(callers):
         raise ConfigError(f"policy.default_callers: unknown callers {sorted(set(default_callers) - set(callers))}")
-    policy = dataclasses.replace(policy, default_callers=default_callers)
+    gate_review = pol.get("gate_review", "block-allow")
+    if gate_review not in REVIEW_MODES:
+        raise ConfigError(f"policy.gate_review must be one of {REVIEW_MODES}")
+    policy = dataclasses.replace(policy, default_callers=default_callers, gate_review=gate_review,
+                                 gate_review_minutes=_int(pol, "gate_review_minutes", 5, 1))
 
     default_run_as = _str(data.get("defaults", {}), "run_as", "")
     actions = {
@@ -668,7 +746,7 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         if not set(a.lease_callers) <= set(resolved or ()):
             raise ConfigError(f"action {name}: lease_callers must be a subset of callers")
         actions[name] = dataclasses.replace(a, callers=resolved)
-    flows = {name: _parse_flow(name, t, actions, callers, default_callers)
+    flows = {name: _parse_flow(name, t, actions, callers, default_callers, policy)
              for name, t in (data.get("flows") or {}).items()}
 
     allowed_exes = raw.get("allowed_executables", [])

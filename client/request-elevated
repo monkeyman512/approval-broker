@@ -14,6 +14,7 @@ Examples:
   request-elevated update-status <update-id> --wait   # follow a self-update to the end
   request-elevated flow run patch-vm -p guest=gpu-01 --reason "..."   # one approval for every step
   request-elevated flow status <flow-id> --wait
+  request-elevated flow answer <flow-id> --gate evaluate --choice keep --reason "what you found"
 
 Exit codes: the command's own exit code when it ran; 77 denied; 78 expired;
 65 request rejected; 66 this caller may not use it (403); 69 broker unavailable, wrong token or error; 70 command
@@ -21,7 +22,7 @@ failed to start or timed out.
 update-status: 0 succeeded (or still running without --wait); 65 rejected; 70 failed or rolled
 back; 71 the rollback failed too (the broker may be down).
 flow: 0 every step succeeded; 1 it stopped at a step (or was aborted) and took its failure path;
-77 denied; 78 expired.
+4 it is paused, waiting for your answer (flow answer); 77 denied; 78 expired.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import urllib.error
 import urllib.request
 
 EX_DATAERR, EX_NOINPUT, EX_UNAVAILABLE, EX_SOFTWARE, EX_DENIED, EX_EXPIRED = 65, 66, 69, 70, 77, 78
+EX_PAUSED = 4  # a flow waits at a pause point for the agent's answer
 TERMINAL = {"succeeded", "failed", "denied", "expired", "error", "aborted"}
 NEW_UPDATE_GRACE_SECONDS = 60  # a just-queued update may not be visible yet
 UPDATE_TERMINAL = {"succeeded", "failed", "rolled_back", "rollback_failed", "rejected"}
@@ -65,7 +67,7 @@ def call(base: str, token: str, method: str, path: str, body: dict | None = None
             message = json.load(e).get("error", e.reason)
         except Exception:  # noqa: BLE001
             message = e.reason
-        code = EX_DATAERR if e.code in (400, 404) else EX_NOINPUT if e.code == 403 else EX_UNAVAILABLE
+        code = EX_DATAERR if e.code in (400, 404, 409) else EX_NOINPUT if e.code == 403 else EX_UNAVAILABLE
         err = BrokerError(f"broker returned {e.code}: {message}", code)
         err.http = e.code
         raise err from None
@@ -133,7 +135,14 @@ def cmd_list(args) -> int:
             for name, p in f["params"].items():
                 print(f"    -p {name}=VALUE   must match /{p['pattern']}/  {p['description']}")
             for i, st in enumerate(f["steps"], 1):
-                cond = f"   (only if {st['when']['step']} exits {'/'.join(map(str, st['when']['exit']))})" if st.get("when") else ""
+                w = st.get("when") or {}
+                cond = (f"   (only if {w['step']} exits {'/'.join(map(str, w['exit']))})" if w.get("step") else
+                        f"   (only if {w['gate']} is {'/'.join(w['choice'])})" if w.get("gate") else "")
+                g = st.get("gate")
+                if g:
+                    print(f"    {i}. PAUSE {st['id']}: {g['prompt']}  [{' | '.join(g['choices'])}; "
+                          f"{g['on_timeout']} after {g['timeout_seconds'] // 60} min]{cond}")
+                    continue
                 print(f"    {i}. {st['action']} {' '.join(f'{k}={v}' for k, v in st['params'].items())}{cond}")
             of = f["on_failure"]
             print("    on failure: " + ("undo the completed steps" if of == "revert" else
@@ -246,7 +255,16 @@ def _flow_progress(view: dict, shown: dict) -> None:
             shown[st["id"]] = st["status"]
             r = st.get("result") or {}
             extra = f" (exit {r.get('exit_code')})" if r and st["status"] != "running" else ""
+            if st.get("choice"):
+                extra = f": {st['choice']} ({st.get('chosen_by')})"
             say(f"flow {view['id']}: step {st['id']} {st['status']}{extra}")
+    g = view.get("gate")
+    if g and shown.get("gate:" + g["id"]) != g["phase"]:
+        shown["gate:" + g["id"]] = g["phase"]
+        if g["phase"] == "review":
+            a = g.get("answer") or {}
+            say(f"flow {view['id']}: your answer {a.get('choice')} at {g['id']} waits for the approver's review "
+                f"({g.get('review_mode')})")
     for f in view.get("failure_status", []):
         key = "failure:" + f["id"]
         if shown.get(key) != f["status"] and f["status"] != "running":
@@ -260,6 +278,9 @@ def _flow_wait(args, view: dict, max_wait: float | None) -> dict:
     status = view["status"]
     _flow_progress(view, shown)
     while view["status"] not in TERMINAL:
+        g = view.get("gate")
+        if g and g["phase"] == "waiting":
+            return view  # the agent's turn: _flow_finish explains and returns EX_PAUSED
         if max_wait is not None and time.monotonic() - started >= max_wait:
             say(f"stopped waiting; flow {view['id']} is still {view['status']}. "
                 f"Check later with: request-elevated flow status {view['id']} --wait")
@@ -273,6 +294,15 @@ def _flow_wait(args, view: dict, max_wait: float | None) -> dict:
 
 
 def _flow_finish(view: dict) -> int:
+    g = view.get("gate")
+    if view["status"] not in TERMINAL and g and g["phase"] == "waiting":
+        left = max(0, int(g["deadline"] - time.time()))
+        print(f"PAUSED at {g['id']}: {g['prompt']}")
+        print(f"choices: {', '.join(g['choices'])}   (without an answer in {left // 60}m{left % 60:02d}s: {g['on_timeout']})")
+        print(f"answer with: request-elevated flow answer {view['id']} --gate {g['id']} --choice CHOICE "
+              "--reason \"what you found\"")
+        print(f"then follow it with: request-elevated flow status {view['id']} --wait")
+        return EX_PAUSED
     for st in view.get("step_status", []) + view.get("failure_status", []):
         r = st.get("result")
         if not r:
@@ -322,10 +352,23 @@ def cmd_flow_status(args) -> int:
     if args.json:
         print(json.dumps(view, indent=2))
         return 0
-    if view["status"] not in TERMINAL:
+    paused = (view.get("gate") or {}).get("phase") == "waiting"
+    if view["status"] not in TERMINAL and not paused:
         say(f"flow {view['id']} is {view['status']}" + (f", at step {view['current']}" if view.get("current") else ""))
         return 0
     return _flow_finish(view)
+
+
+def cmd_flow_answer(args) -> int:
+    body = {"gate": args.gate, "choice": args.choice, "reason": args.reason}
+    view = call(args.url, args.token, "POST", f"/v1/flows/{args.id}/answer", body)
+    g = view.get("gate")
+    if g and g["phase"] == "review":
+        say(f"answer {args.choice} recorded; it waits for the approver's review ({g.get('review_mode')}). "
+            f"Follow with: request-elevated flow status {view['id']} --wait")
+    else:
+        say(f"answer {args.choice} taken; the flow goes on. Follow with: request-elevated flow status {view['id']} --wait")
+    return 0
 
 
 def main() -> int:
@@ -364,6 +407,12 @@ def main() -> int:
     p.add_argument("--detach", action="store_true", help="print the flow ID and return immediately")
     p.add_argument("--max-wait", type=float, default=None)
     p.set_defaults(func=cmd_flow_run)
+    p = fsub.add_parser("answer", help="answer a flow that is paused, waiting for you")
+    p.add_argument("id")
+    p.add_argument("--gate", required=True)
+    p.add_argument("--choice", required=True)
+    p.add_argument("--reason", required=True, help="what you found; shown to the approver and logged")
+    p.set_defaults(func=cmd_flow_answer)
     p = fsub.add_parser("status", help="show (or wait for) a flow")
     p.add_argument("id")
     p.add_argument("--wait", action="store_true")

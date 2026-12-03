@@ -123,7 +123,11 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
                 "description": f.description,
                 "params": {p.name: {"pattern": p.pattern.pattern, "description": p.description} for p in f.params.values()},
                 "steps": [{"id": s.id, "action": s.action, "params": s.params,
-                           "when": {"step": s.when_step, "exit": list(s.when_exit)} if s.when_step else None}
+                           "when": ({"step": s.when_step, "exit": list(s.when_exit)} if s.when_step else
+                                    {"gate": s.when_gate, "choice": list(s.when_choice)} if s.when_gate else None),
+                           "gate": ({"prompt": s.gate.prompt, "choices": list(s.gate.choices), "on_timeout": s.gate.on_timeout,
+                                     "timeout_seconds": s.gate.timeout_seconds, "review": s.gate.review}
+                                    if s.gate is not None else None)}
                           for s in f.steps],
                 "on_failure": "revert" if f.revert_on_failure else [{"id": s.id, "action": s.action, "params": s.params}
                                                                     for s in f.on_failure],
@@ -242,11 +246,30 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
             return _error(404, "no such update" if update_id != "latest" else "no updates yet")
         return web.json_response(view)
 
+    async def flow_answer(request: web.Request) -> web.Response:
+        """Claude's answer at a pause point: {"gate": "...", "choice": "...", "reason": "..."}."""
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _error(400, "body must be JSON")
+        if not isinstance(body, dict):
+            return _error(400, "body must be a JSON object")
+        run = broker.get_flow(request.match_info["id"])
+        if run is None or not _mine(request, run):
+            return _error(404, "unknown flow")
+        try:
+            run = broker.answer_gate(run.id, str(body.get("gate", "")), str(body.get("choice", "")),
+                                     body.get("reason", ""), caller=request["caller"])
+        except RequestError as e:
+            return _error(409 if "isn't waiting" in str(e) or "already has" in str(e) else 400, str(e))
+        return web.json_response(run.view())
+
     app = web.Application(middlewares=[auth], client_max_size=64 * 1024)
     app.router.add_get("/v1/actions", list_actions)
     app.router.add_post("/v1/requests", submit)
     app.router.add_get("/v1/requests/{id}", status)
     app.router.add_post("/v1/flows", submit_flow)
     app.router.add_get("/v1/flows/{id}", flow_status)
+    app.router.add_post("/v1/flows/{id}/answer", flow_answer)
     app.router.add_get("/v1/updates/{id}", update_status)
     return app

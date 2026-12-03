@@ -343,7 +343,7 @@ class FlowConfigTests(unittest.TestCase):
             (self.flow(step.format(id="one", action="peek", params='{host = "UPPER"}'), params=""), "doesn't match peek's pattern"),
             (self.flow(ok + ok), "step ids must be unique"),
             (self.flow(ok + step.format(id="two", action="peek", params='{host = "{host}"}') + 'when = {step = "three", exit = [0]}\n'),
-             "when.step must name an earlier step"),
+             "when.step must name an earlier"),
             (self.flow(ok, params='[flows.f.params.host]\npattern = "^[a-z]+$"\n[flows.f.params.unused]\npattern = ".*"\n'),
              r"params \['unused'\] aren't used"),
             (self.flow(step.format(id="one", action="install", params='{host = "{host}", code = "0"}')),

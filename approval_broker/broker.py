@@ -101,8 +101,9 @@ class Request:
         return out
 
 
-STEP_WAITING, STEP_RUNNING, STEP_OK, STEP_UNCHANGED, STEP_FAILED, STEP_SKIPPED = (
-    "waiting", "running", "succeeded", "unchanged", "failed", "skipped")
+STEP_WAITING, STEP_RUNNING, STEP_OK, STEP_UNCHANGED, STEP_FAILED, STEP_SKIPPED, STEP_PAUSED = (
+    "waiting", "running", "succeeded", "unchanged", "failed", "skipped", "paused")
+GATE_POLL_SECONDS = 0.2  # how often a paused flow checks its deadlines (answers wake it at once)
 
 
 def _result_view(result: executor.ExecResult | None) -> dict | None:
@@ -128,12 +129,23 @@ class FlowRun:
     failed_step: str = ""
     abort_requested_by: int | None = None
     note: str = ""
+    gate: dict | None = None  # the open pause point (see Broker._gate)
+    version: int = 0  # bumped on every change a long poll should report
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    wake: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     notify_ref: object = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         for s in self.plan.steps:
             self.steps.setdefault(s.id, {"status": STEP_WAITING, "result": None})
+
+    def gate_view(self) -> dict | None:
+        g = self.gate
+        if g is None:
+            return None
+        return {"id": g["id"], "prompt": g["prompt"], "choices": g["choices"], "on_timeout": g["on_timeout"],
+                "deadline": g["deadline"], "phase": g["phase"], "answer": g.get("answer"),
+                "review_mode": g.get("review_mode"), "review_deadline": g.get("review_deadline")}
 
     def view(self) -> dict:
         return {
@@ -141,8 +153,10 @@ class FlowRun:
             "kind": "flow",
             "status": self.status.value,
             **self.plan.view(),
-            "step_status": [{"id": s.id, "status": self.steps[s.id]["status"], "result": _result_view(self.steps[s.id]["result"])}
+            "step_status": [{"id": s.id, "status": self.steps[s.id]["status"], "result": _result_view(self.steps[s.id]["result"]),
+                             "choice": self.steps[s.id].get("choice"), "chosen_by": self.steps[s.id].get("chosen_by")}
                             for s in self.plan.steps],
+            "gate": self.gate_view(),
             "failure_status": [{"id": f["id"], "summary": f["summary"], "status": f["status"],
                                 "result": _result_view(f["result"])} for f in self.failure_steps],
             "current": self.current or None,
@@ -473,9 +487,9 @@ class Broker:
         run = self.get_flow(flow_id)
         if run is None or run.status in TERMINAL or timeout <= 0:
             return run
-        before = (run.status, run.current, len(run.failure_steps))
+        before = (run.status, run.current, len(run.failure_steps), run.version)
         deadline = self.clock() + timeout
-        while self.clock() < deadline and (run.status, run.current, len(run.failure_steps)) == before \
+        while self.clock() < deadline and (run.status, run.current, len(run.failure_steps), run.version) == before \
                 and run.status not in TERMINAL:
             try:
                 await asyncio.wait_for(run.done.wait(), min(1.0, max(0.0, deadline - self.clock())))
@@ -532,8 +546,140 @@ class Broker:
             return f"Abort of `{run.id}` is already under way."
         run.abort_requested_by = user_id
         self.audit.write("flow_abort_requested", flow_id=run.id, user_id=user_id, step=run.current)
+        self._bump(run)
         self._spawn(self._safe_flow_update(run))
+        if run.gate is not None:
+            return f"Aborting `{run.id}`: it stops waiting at {run.gate['id']}, then the failure path runs."
         return f"Aborting `{run.id}`: the running step finishes first, then the failure path runs."
+
+    # ----- pause points (gates) ----------------------------------------
+
+    def _bump(self, run: FlowRun) -> None:
+        run.version += 1
+        run.wake.set()
+
+    def _open_gate(self, run: FlowRun, gate_id: str) -> tuple[dict, StepPlan]:
+        if run.status is not Status.RUNNING or run.gate is None:
+            raise RequestError(f"flow {run.id} isn't waiting for an answer")
+        if run.gate["id"] != gate_id:
+            raise RequestError(f"flow {run.id} is waiting at {run.gate['id']}, not {gate_id}")
+        step = next(s for s in run.plan.steps if s.id == gate_id)
+        return run.gate, step
+
+    def answer_gate(self, flow_id: str, gate_id: str, choice: str, reason: str, caller: str = "") -> FlowRun:
+        """Claude's answer. Its choice's review mode decides whether it waits for the approver."""
+        run = self.flows.get(flow_id)
+        if run is None or (self.cfg.callers and run.caller != caller):
+            raise RequestError("unknown flow")
+        g, step = self._open_gate(run, gate_id)
+        if g["phase"] != "waiting":
+            raise RequestError(f"{gate_id} already has an answer ({g['phase']})")
+        if choice not in step.gate.choices:
+            raise RequestError(f"choice must be one of {list(step.gate.choices)}")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > self.cfg.policy.max_reason_chars:
+            raise RequestError("a non-empty 'reason' (what you found) is required")
+        now = self.clock()
+        mode = step.gate.review[choice]
+        g["answer"] = {"choice": choice, "reason": reason.strip(), "by": caller or "agent", "at": now}
+        self.audit.write("gate_answered", flow_id=run.id, gate=gate_id, choice=choice, reason=reason.strip(),
+                         caller=caller, review=mode)
+        if mode == "none":
+            g.update(phase="answered", chosen=choice, chosen_by="agent")
+        else:
+            g.update(phase="review", review_mode=mode, review_deadline=now + step.gate.review_seconds)
+        self._bump(run)
+        self._spawn(self._safe_flow_update(run))
+        return run
+
+    def choose_gate(self, flow_id: str, gate_id: str, choice: str, user_id: int) -> str:
+        """The approver answers (or overrides an answer under review): every choice was in the approved plan."""
+        if user_id not in self.cfg.approver_user_ids:
+            self.audit.write("unauthorized_decision", flow_id=flow_id, user_id=user_id)
+            raise DecisionError("you are not an approver for this broker")
+        run = self.flows.get(flow_id)
+        if run is None:
+            raise DecisionError("unknown flow (the broker may have restarted)")
+        try:
+            g, step = self._open_gate(run, gate_id)
+        except RequestError as e:
+            raise DecisionError(str(e)) from None
+        if g["phase"] == "answered" or choice not in step.gate.choices:
+            raise DecisionError("that gate is already settled" if g["phase"] == "answered" else "not one of its choices")
+        g.update(phase="answered", chosen=choice, chosen_by="approver")
+        self.audit.write("gate_chosen", flow_id=run.id, gate=gate_id, choice=choice, user_id=user_id)
+        self._bump(run)
+        return f"`{run.id}`: {gate_id} → {choice}."
+
+    def review_gate(self, flow_id: str, gate_id: str, allow: bool, user_id: int) -> str:
+        """Allow or deny Claude's answer under review. A denied answer takes the gate's on_timeout choice."""
+        if user_id not in self.cfg.approver_user_ids:
+            self.audit.write("unauthorized_decision", flow_id=flow_id, user_id=user_id)
+            raise DecisionError("you are not an approver for this broker")
+        run = self.flows.get(flow_id)
+        if run is None:
+            raise DecisionError("unknown flow (the broker may have restarted)")
+        try:
+            g, step = self._open_gate(run, gate_id)
+        except RequestError as e:
+            raise DecisionError(str(e)) from None
+        if g["phase"] != "review":
+            raise DecisionError("there is no answer waiting for review")
+        ans = g["answer"]["choice"]
+        if allow:
+            g.update(phase="answered", chosen=ans, chosen_by="agent, allowed by the approver")
+        else:
+            g.update(phase="answered", chosen=step.gate.on_timeout, chosen_by=f"approver denied the agent's {ans}")
+        self.audit.write("gate_reviewed", flow_id=run.id, gate=gate_id, answer=ans, allowed=allow, user_id=user_id)
+        self._bump(run)
+        return f"`{run.id}`: {gate_id}: {'allowed' if allow else 'denied'} {ans}" + (
+            "" if allow else f"; taking {step.gate.on_timeout}")
+
+    async def _gate(self, run: FlowRun, step: StepPlan) -> str | None:
+        """Wait at a pause point. Returns the choice taken, or None if the flow was aborted meanwhile."""
+        g_spec = step.gate
+        now = self.clock()
+        run.gate = {"id": step.id, "prompt": g_spec.prompt, "choices": list(g_spec.choices),
+                    "on_timeout": g_spec.on_timeout, "deadline": now + g_spec.timeout_seconds, "phase": "waiting",
+                    "answer": None}
+        run.current = step.id
+        run.steps[step.id]["status"] = STEP_PAUSED
+        self.audit.write("gate_waiting", flow_id=run.id, gate=step.id, choices=list(g_spec.choices),
+                         on_timeout=g_spec.on_timeout, deadline=run.gate["deadline"])
+        self._journal(run)
+        self._bump(run)
+        await self._safe_flow_update(run)
+        while True:
+            g = run.gate
+            if run.abort_requested_by is not None:
+                return None
+            now = self.clock()
+            if g["phase"] == "answered":
+                choice, by = g["chosen"], g["chosen_by"]
+                break
+            if g["phase"] == "waiting" and now >= g["deadline"]:
+                choice, by = g_spec.on_timeout, "timeout (no answer)"
+                break
+            if g["phase"] == "review" and now >= g["review_deadline"]:
+                ans = g["answer"]["choice"]
+                if g["review_mode"] == "block-allow":
+                    choice, by = ans, "agent (no objection in time)"
+                else:
+                    choice, by = g_spec.on_timeout, f"the agent's {ans} wasn't allowed in time"
+                break
+            run.wake.clear()
+            try:
+                await asyncio.wait_for(run.wake.wait(), GATE_POLL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+        state = run.steps[step.id]
+        state.update(status=STEP_OK, choice=choice, chosen_by=by)
+        if g.get("answer"):
+            state["answer"] = g["answer"]
+        self.audit.write("gate_closed", flow_id=run.id, gate=step.id, choice=choice, by=by)
+        run.gate = None
+        run.current = ""
+        self._bump(run)
+        return choice
 
     def _step_ok(self, step: StepPlan, result: executor.ExecResult) -> bool:
         return not result.error and result.exit_code is not None and (
@@ -548,7 +694,7 @@ class Broker:
 
     async def _execute_flow(self, run: FlowRun) -> None:
         run.status = Status.RUNNING
-        deadline = self.clock() + run.plan.timeout_seconds
+        deadline = self.clock() + run.plan.timeout_seconds  # time spent waiting at gates is added back
         changed: list[StepPlan] = []  # steps that succeeded and changed something, in order
         stop = ""
         for step in run.plan.steps:
@@ -559,13 +705,26 @@ class Broker:
                 stop = f"the flow's time limit ({run.plan.timeout_seconds // 60} min) passed"
                 break
             state = run.steps[step.id]
+            skip = False
             if step.when_step:
                 prior = run.steps[step.when_step]
                 code = prior["result"].exit_code if prior["result"] else None
-                if prior["status"] not in (STEP_OK, STEP_UNCHANGED) or code not in step.when_exit:
-                    state["status"] = STEP_SKIPPED
-                    self.audit.write("flow_step", flow_id=run.id, step=step.id, status=STEP_SKIPPED)
-                    continue
+                skip = prior["status"] not in (STEP_OK, STEP_UNCHANGED) or code not in step.when_exit
+            elif step.when_gate:
+                skip = run.steps[step.when_gate].get("choice") not in step.when_choice
+            if skip:
+                state["status"] = STEP_SKIPPED
+                self.audit.write("flow_step", flow_id=run.id, step=step.id, status=STEP_SKIPPED)
+                continue
+            if step.gate is not None:
+                paused = self.clock()
+                choice = await self._gate(run, step)
+                deadline += self.clock() - paused
+                if choice is None:
+                    stop = "aborted by the approver"
+                    break
+                await self._safe_flow_update(run)
+                continue
             run.current = step.id
             state["status"] = STEP_RUNNING
             self._journal(run)
@@ -666,6 +825,7 @@ class Broker:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             data = {"id": run.id, "flow": run.plan.flow, "params": run.plan.params, "status": run.status.value,
                     "current": run.current, "steps": {k: v["status"] for k, v in run.steps.items()},
+                    "gate": {"id": run.gate["id"], "phase": run.gate["phase"]} if run.gate else None,
                     "failure_steps": [{"id": f["id"], "status": f["status"]} for f in run.failure_steps],
                     "revert_on_failure": run.plan.revert_on_failure,
                     "on_failure": [s.summary() for s in run.plan.on_failure]}
@@ -690,11 +850,13 @@ class Broker:
             except (OSError, ValueError):
                 data = {"id": path.stem}
             done = [k for k, v in (data.get("steps") or {}).items() if v in (STEP_OK, STEP_UNCHANGED)]
-            pending = [k for k, v in (data.get("steps") or {}).items() if v in (STEP_WAITING, STEP_RUNNING)]
+            pending = [k for k, v in (data.get("steps") or {}).items() if v in (STEP_WAITING, STEP_RUNNING, STEP_PAUSED)]
             failure = "revert the completed steps" if data.get("revert_on_failure") else (
                 "; ".join(data.get("on_failure") or []) or "none")
+            where = (f"while waiting for an answer at {data['gate']['id']}" if data.get("gate")
+                     else f"during step {data.get('current') or '?'}")
             report = (f"Flow {data.get('id')} ({data.get('flow', '?')} {data.get('params', {})}) was interrupted when "
-                      f"the broker stopped, during step {data.get('current') or '?'}. Finished: {', '.join(done) or 'none'}. "
+                      f"the broker stopped, {where}. Finished: {', '.join(done) or 'none'}. "
                       f"Not finished: {', '.join(pending) or 'none'}. Its failure path ({failure}) did not run; "
                       "nothing is resumed automatically.")
             self.audit.write("flow_interrupted", flow_id=data.get("id"), journal=data)

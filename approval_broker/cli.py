@@ -185,7 +185,13 @@ def cmd_check_config(args) -> int:
         who = "" if f.callers is None else f"; callers: {', '.join(f.callers) or 'none'}"
         print(f"  flow {f.name}: params {params}; {f.timeout_seconds // 60} min{who}")
         for s in f.steps:
-            cond = f"  (if {s.when_step} exits {'/'.join(map(str, s.when_exit))})" if s.when_step else ""
+            cond = (f"  (if {s.when_step} exits {'/'.join(map(str, s.when_exit))})" if s.when_step else
+                    f"  (if {s.when_gate} is {'/'.join(s.when_choice)})" if s.when_gate else "")
+            if s.gate is not None:
+                review = ", ".join(f"{c}: {m}" for c, m in s.gate.review.items())
+                print(f"      {s.id}: PAUSE [{' | '.join(s.gate.choices)}; {s.gate.on_timeout} after "
+                      f"{s.gate.timeout_seconds // 60} min; review {review}]{cond}")
+                continue
             print(f"      {s.id}: {s.action} {' '.join(f'{k}={v}' for k, v in s.params.items())}{cond}")
         print("      on failure: " + ("revert the completed steps" if f.revert_on_failure else
                                        "; ".join(f"{s.action} {' '.join(f'{k}={v}' for k, v in s.params.items())}"
