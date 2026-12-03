@@ -229,6 +229,26 @@ class CallerApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rc, 66, err)
         self.assertIn("127.0.0.1 isn't a known caller", err)
 
+    async def test_without_callers_the_list_has_every_action(self):
+        """v0.4.0 hid flow_only actions here, so the self-updater's health check (which compares the list with
+        the config) failed and rolled the update back (2026-12-03)."""
+        cfg, _ = make_config(extra=ACTIONS + '[actions.only-in-flows]\nargv = ["echo", "x"]\nrevert = "none"\nflow_only = true\n')
+        await self.start(cfg)
+        rc, out, err = await self.client("list")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("only-in-flows:", out)
+        self.assertIn("(only inside flows)", out)
+        import urllib.request
+
+        def fetch():  # the way the self-updater's health check reads it (blocking, so off the event loop)
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(self.url + "/v1/actions") as resp:
+                return json.load(resp)
+
+        names = sorted(a["name"] for a in (await asyncio.to_thread(fetch))["actions"])
+        self.assertEqual(names, sorted(cfg.actions))  # exactly what the health check expects
+        rc, _, err = await self.client("run", "--action", "only-in-flows", "--reason", "r")
+        self.assertEqual(rc, 66, err)  # still refused on its own
+
     async def test_tokens(self):
         cfg, _ = load()
         a = cfg.callers["agent-a"]
