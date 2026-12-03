@@ -351,6 +351,7 @@ class FlowPlanTests(unittest.TestCase):
         self.assertEqual(stop.plan.argv[1:], ("svc", "stop", "gpu-01", "a.service"))
         self.assertEqual(stop.revert_plan.argv[1:], ("svc", "start", "gpu-01", "a.service"))
         self.assertEqual(plan.targets, ("gpu-01",))
+        self.assertEqual(plan_flow(self.cfg, "look", {"host": "gpu-01"}).targets, ())  # read-only: locks nothing
         self.assertNotEqual(plan.fingerprint, plan_flow(self.cfg, "swap", {"host": "gpu-02", "code": "0"}).fingerprint)
 
     def test_bad_params_and_per_value_irreversible(self):

@@ -50,8 +50,9 @@ class FlowPlan:
 
     @property
     def targets(self) -> tuple[str, ...]:
-        """What this flow locks while it runs."""
-        return tuple(sorted({s.target for s in self.steps + self.on_failure if s.target}))
+        """What this flow locks while it runs: the targets of steps that change something (read-only steps
+        lock nothing, so a pre-approved sweep never holds up real work)."""
+        return tuple(sorted({s.target for s in self.steps + self.on_failure if s.target and s.revert.kind != "none"}))
 
     @property
     def fingerprint(self) -> str:
