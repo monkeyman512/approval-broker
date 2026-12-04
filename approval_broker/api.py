@@ -125,6 +125,7 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
                 "steps": [{"id": s.id, "action": s.action, "params": s.params,
                            "when": ({"step": s.when_step, "exit": list(s.when_exit)} if s.when_step else
                                     {"gate": s.when_gate, "choice": list(s.when_choice)} if s.when_gate else None),
+                           "on_failure": [{"id": h.id, "action": h.action, "params": h.params} for h in s.on_failure],
                            "gate": ({"prompt": s.gate.prompt, "choices": list(s.gate.choices), "on_timeout": s.gate.on_timeout,
                                      "timeout_seconds": s.gate.timeout_seconds, "review": s.gate.review}
                                     if s.gate is not None else None)}

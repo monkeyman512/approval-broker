@@ -95,6 +95,8 @@ def _step_line(n: int, step: StepPlan, steps_by_id: dict[str, int], status: str 
         line += f"   (only if step {steps_by_id[step.when_gate]} is {'/'.join(step.when_choice)})"
     if state and state.get("choice"):
         line += f"   → {state['choice']} ({state.get('chosen_by')})"
+    for h in step.on_failure:
+        line += f"\n        ↳ if it fails: {h.summary()}"
     return line
 
 

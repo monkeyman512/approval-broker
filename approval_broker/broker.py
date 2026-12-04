@@ -757,6 +757,9 @@ class Broker:
         step that can't be reverted."""
         todo: list[tuple[str, str, CommandPlan | None, str]] = []  # (id, summary, plan, why not run)
         failed = next((s for s in run.plan.steps if s.id == run.failed_step), None)
+        if failed is not None and failed.on_failure:
+            # The failed step's own handlers first (e.g. roll back only the machine whose step failed).
+            todo += [(h.id, f"{h.summary()}  (because {failed.id} failed)", h.plan, "") for h in failed.on_failure]
         if run.plan.revert_on_failure and failed is not None and failed.revert.kind in ("irreversible", "own"):
             # It may have changed things before it failed (a half-done upgrade). Undoing earlier steps could
             # remove the very restore point taken for it, so nothing is reverted.
@@ -776,7 +779,7 @@ class Broker:
                              + ("; a restore point was taken earlier in this flow" if kind == "irreversible" else "")))
                 break
         else:
-            todo = [(s.id, s.summary(), s.plan, "") for s in run.plan.on_failure]
+            todo += [(s.id, s.summary(), s.plan, "") for s in run.plan.on_failure]
         for sid, summary, plan, why_not in todo:
             entry = {"id": sid, "summary": summary, "status": STEP_RUNNING, "result": None}
             run.failure_steps.append(entry)

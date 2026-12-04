@@ -31,6 +31,7 @@ class StepPlan:
     gate: GateSpec | None = None
     when_gate: str = ""
     when_choice: tuple[str, ...] = ()
+    on_failure: tuple["StepPlan", ...] = ()  # this step's own failure handlers
 
     def summary(self) -> str:
         if self.gate is not None:
@@ -46,6 +47,8 @@ class StepPlan:
         if self.gate is not None:
             g = self.gate
             d["gate"] = [g.prompt, g.choices, g.timeout_seconds, g.on_timeout, sorted(g.review.items()), g.review_seconds]
+        if self.on_failure:
+            d["on_failure"] = [h.digest() for h in self.on_failure]
         return d
 
 
@@ -64,7 +67,8 @@ class FlowPlan:
     def targets(self) -> tuple[str, ...]:
         """What this flow locks while it runs: the targets of steps that change something (read-only steps
         lock nothing, so a pre-approved sweep never holds up real work)."""
-        return tuple(sorted({s.target for s in self.steps + self.on_failure if s.target and s.revert.kind != "none"}))
+        every = [*self.steps, *self.on_failure, *(h for s in self.steps for h in s.on_failure)]
+        return tuple(sorted({s.target for s in every if s.target and s.revert.kind != "none"}))
 
     @property
     def fingerprint(self) -> str:
@@ -83,6 +87,8 @@ class FlowPlan:
                    "ok_exit": list(s.ok_exit), "when": when,
                    "revert": s.revert.kind, "revert_command": s.revert_plan.display if s.revert_plan else None,
                    "target": s.target}
+            if s.on_failure:
+                out["on_failure"] = [step(h) for h in s.on_failure]
             if s.gate is not None:
                 g = s.gate
                 out["gate"] = {"prompt": g.prompt, "choices": list(g.choices), "timeout_seconds": g.timeout_seconds,
@@ -116,7 +122,8 @@ def _plan_step(cfg: Config, s: FlowStepSpec, values: dict[str, str]) -> StepPlan
         except RequestError as e:
             raise RequestError(f"step {s.id}: its revert: {e}") from None
     return StepPlan(s.id, s.action, params, plan, s.ok_exit, s.when_step, s.when_exit, revert, revert_plan,
-                    _render(spec.target, params), spec.unchanged_exit, None, s.when_gate, s.when_choice)
+                    _render(spec.target, params), spec.unchanged_exit, None, s.when_gate, s.when_choice,
+                    tuple(_plan_step(cfg, h, values) for h in s.on_failure))
 
 
 def plan_flow(cfg: Config, name: str, params: dict) -> FlowPlan:

@@ -144,6 +144,7 @@ class FlowStepSpec:
     gate: GateSpec | None = None
     when_gate: str = ""  # run only if this earlier gate's choice is one of when_choice
     when_choice: tuple[str, ...] = ()
+    on_failure: tuple["FlowStepSpec", ...] = ()  # run only if THIS step fails, before the flow's failure path
 
 
 @dataclass(frozen=True)
@@ -521,7 +522,7 @@ def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str,
         gate = _parse_gate(where, t["gate"], policy or Policy())
         when = _parse_when(where, t["when"], earlier) if "when" in t else ("", (), "", ())
         return FlowStepSpec(sid, "", {}, (0,), when[0], when[1], gate, when[2], when[3])
-    unknown = set(t) - ({"id", "action", "params", "ok_exit"} | (set() if failure else {"when"}))
+    unknown = set(t) - ({"id", "action", "params", "ok_exit"} | (set() if failure else {"when", "on_failure"}))
     if unknown:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
     spec = actions.get(t.get("action"))
@@ -543,7 +544,13 @@ def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str,
     if not isinstance(ok, list) or not ok or not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 256 for c in ok):
         raise ConfigError(f"{where}: ok_exit must be a non-empty list of exit codes")
     when = _parse_when(where, t["when"], earlier) if "when" in t else ("", (), "", ())
-    return FlowStepSpec(sid, spec.name, dict(params), tuple(ok), when[0], when[1], None, when[2], when[3])
+    handlers: list[FlowStepSpec] = []
+    raw_handlers = t.get("on_failure", [])
+    if not isinstance(raw_handlers, list):
+        raise ConfigError(f"{where}: on_failure must be an array of step tables (run only if this step fails)")
+    for h in raw_handlers:
+        handlers.append(_parse_step(flow, h, actions, fparams, earlier, failure=True, policy=policy))
+    return FlowStepSpec(sid, spec.name, dict(params), tuple(ok), when[0], when[1], None, when[2], when[3], tuple(handlers))
 
 
 def restore_point_problems(steps: list[tuple[str, ActionSpec, str, Revert | None]]) -> list[str]:
@@ -551,11 +558,11 @@ def restore_point_problems(steps: list[tuple[str, ActionSpec, str, Revert | None
     earlier step that makes a restore point for the same target."""
     problems, protected = [], set()
     for sid, spec, target, revert in steps:
+        if spec.restore_point and target:
+            protected.add(target)  # a step that makes a restore point is covered by it (e.g. replacing a checkpoint)
         if revert is not None and revert.kind == "irreversible" and not (target and target in protected):
             problems.append(f"step {sid} ({spec.name}) is irreversible"
                             + (f" on {target}" if target else "") + " and no earlier step makes a restore point for it")
-        if spec.restore_point and target:
-            protected.add(target)
     return problems
 
 
@@ -589,10 +596,11 @@ def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str,
             raise ConfigError(f"{where}: on_failure must be \"revert\" or an array of step tables")
         for st in of:
             failure.append(_parse_step(name, st, actions, fparams, steps, failure=True))
-    ids = [s.id for s in steps + failure]
+    handlers = [h for s in steps for h in s.on_failure]
+    ids = [s.id for s in steps + failure + handlers]
     if len(ids) != len(set(ids)):
         raise ConfigError(f"{where}: step ids must be unique")
-    used = {p for s in steps + failure for v in s.params.values() for p in _placeholders(v)}
+    used = {p for s in steps + failure + handlers for v in s.params.values() for p in _placeholders(v)}
     if set(fparams) - used:
         raise ConfigError(f"{where}: params {sorted(set(fparams) - used)} aren't used by any step")
     irreversible_ok = _str(t, "irreversible_ok", "")
@@ -651,7 +659,7 @@ def _parse_preapproved(items, actions: dict[str, ActionSpec], flows: dict[str, F
             spec = flows.get(t["flow"])
             if spec is None:
                 raise ConfigError(f"preapproved rule {name}: no flow {t['flow']!r}")
-            for s in spec.steps + spec.on_failure:
+            for s in [*spec.steps, *spec.on_failure, *(h for st in spec.steps for h in st.on_failure)]:
                 if s.gate is not None:
                     raise ConfigError(f"preapproved rule {name}: flow {spec.name} waits for answers (gate {s.id}); "
                                       "it can't be pre-approved")
