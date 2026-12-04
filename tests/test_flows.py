@@ -612,6 +612,7 @@ class FlowBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.broker.approve_flow(run.id, APPROVER, totp(KEY, self.now[0]))
         await self.broker.drain()
         done = render_flow_embed(run)
+        self.assertIn("Finished: failed", done.footer.text)  # not "Abort lets the running step finish"
         self.assertIn("✗", done.description)
         self.assertIn("revert stop-a", done.description)
 

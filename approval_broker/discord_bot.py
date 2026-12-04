@@ -16,7 +16,7 @@ import logging
 
 import discord
 
-from .broker import (STEP_FAILED, STEP_OK, STEP_PAUSED, STEP_RUNNING, STEP_SKIPPED, STEP_UNCHANGED, Broker,
+from .broker import (STEP_FAILED, STEP_OK, STEP_PAUSED, STEP_RUNNING, STEP_SKIPPED, STEP_UNCHANGED, TERMINAL, Broker,
                      DecisionError, FlowRun, Request, Status)
 from .flows import StepPlan
 
@@ -155,6 +155,8 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
         embed.set_footer(text=f"Ran without a decision: pre-approved rule {run.preapproved_by} (read-only steps only).")
     elif run.status is Status.PENDING:
         embed.set_footer(text="One code approves every step above, including the failure path. Deny needs no code.")
+    elif run.status in TERMINAL:
+        embed.set_footer(text=f"Finished: {run.status.value}. Nothing more will run for this flow.")
     else:
         embed.set_footer(text="Abort lets the running step finish, then runs the failure path. It asks to confirm.")
     return embed
