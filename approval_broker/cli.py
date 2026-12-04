@@ -193,6 +193,8 @@ def cmd_check_config(args) -> int:
                       f"{s.gate.timeout_seconds // 60} min; review {review}]{cond}")
                 continue
             print(f"      {s.id}: {s.action} {' '.join(f'{k}={v}' for k, v in s.params.items())}{cond}")
+            for h in s.on_failure:
+                print(f"          if it fails: {h.action} {' '.join(f'{k}={v}' for k, v in h.params.items())}")
         print("      on failure: " + ("revert the completed steps" if f.revert_on_failure else
                                        "; ".join(f"{s.action} {' '.join(f'{k}={v}' for k, v in s.params.items())}"
                                                  for s in f.on_failure) or "stop"))

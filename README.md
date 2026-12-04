@@ -209,7 +209,22 @@ params = {host = "{host}"}
   all: it may have changed things before failing, and its restore point is the way back.
 - **Restore points:** a flow with an irreversible step on a target is refused unless an earlier step makes a
   restore point for that target, or the flow says why that's acceptable (`irreversible_ok = "..."`, shown in
-  the approval).
+  the approval). A step that itself makes the restore point (say, one that replaces a checkpoint) counts as
+  covered.
+- **Failure handlers on one step:** `[[flows.X.steps.on_failure]]` under a step runs only if *that* step
+  fails, before the flow's own failure path. In a flow that patches several hosts, each host's risky steps
+  can roll back just that host, leaving the hosts already done as they are.
+
+  ```toml
+  [[flows.patch-all.steps]]
+  id = "install-web-01"
+  action = "updates-install"
+  params = {host = "web-01"}
+  [[flows.patch-all.steps.on_failure]]
+  id = "rollback-web-01"
+  action = "checkpoint-rollback"            # flow_only = true: never requested on its own
+  params = {host = "web-01"}
+  ```
 
 **Discord:**
 - The approval message lists every step, its revert marker (↺ revertible, • read-only or transient,

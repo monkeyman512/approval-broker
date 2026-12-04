@@ -144,6 +144,8 @@ def cmd_list(args) -> int:
                           f"{g['on_timeout']} after {g['timeout_seconds'] // 60} min]{cond}")
                     continue
                 print(f"    {i}. {st['action']} {' '.join(f'{k}={v}' for k, v in st['params'].items())}{cond}")
+                for h in st.get("on_failure") or []:
+                    print(f"         if it fails: {h['action']} {' '.join(f'{k}={v}' for k, v in h['params'].items())}")
             of = f["on_failure"]
             print("    on failure: " + ("undo the completed steps" if of == "revert" else
                                          "; ".join(f"{x['action']} {' '.join(f'{k}={v}' for k, v in x['params'].items())}" for x in of) or "stop"))
