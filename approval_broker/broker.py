@@ -130,6 +130,8 @@ class FlowRun:
     abort_requested_by: int | None = None
     note: str = ""
     gate: dict | None = None  # the open pause point (see Broker._gate)
+    started_at: float | None = None  # when its first step started (after approval)
+    finished_at: float | None = None
     version: int = 0  # bumped on every change a long poll should report
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     wake: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -154,8 +156,11 @@ class FlowRun:
             "status": self.status.value,
             **self.plan.view(),
             "step_status": [{"id": s.id, "status": self.steps[s.id]["status"], "result": _result_view(self.steps[s.id]["result"]),
-                             "choice": self.steps[s.id].get("choice"), "chosen_by": self.steps[s.id].get("chosen_by")}
+                             "choice": self.steps[s.id].get("choice"), "chosen_by": self.steps[s.id].get("chosen_by"),
+                             "started_at": self.steps[s.id].get("started_at"), "ended_at": self.steps[s.id].get("ended_at")}
                             for s in self.plan.steps],
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
             "gate": self.gate_view(),
             "failure_status": [{"id": f["id"], "summary": f["summary"], "status": f["status"],
                                 "result": _result_view(f["result"])} for f in self.failure_steps],
@@ -643,6 +648,7 @@ class Broker:
                     "answer": None}
         run.current = step.id
         run.steps[step.id]["status"] = STEP_PAUSED
+        run.steps[step.id]["started_at"] = now
         self.audit.write("gate_waiting", flow_id=run.id, gate=step.id, choices=list(g_spec.choices),
                          on_timeout=g_spec.on_timeout, deadline=run.gate["deadline"])
         self._journal(run)
@@ -672,7 +678,7 @@ class Broker:
             except asyncio.TimeoutError:
                 pass
         state = run.steps[step.id]
-        state.update(status=STEP_OK, choice=choice, chosen_by=by)
+        state.update(status=STEP_OK, choice=choice, chosen_by=by, ended_at=self.clock())
         if g.get("answer"):
             state["answer"] = g["answer"]
         self.audit.write("gate_closed", flow_id=run.id, gate=step.id, choice=choice, by=by)
@@ -694,7 +700,8 @@ class Broker:
 
     async def _execute_flow(self, run: FlowRun) -> None:
         run.status = Status.RUNNING
-        deadline = self.clock() + run.plan.timeout_seconds  # time spent waiting at gates is added back
+        run.started_at = self.clock()
+        deadline = run.started_at + run.plan.timeout_seconds  # time spent waiting at gates is added back
         changed: list[StepPlan] = []  # steps that succeeded and changed something, in order
         stop = ""
         for step in run.plan.steps:
@@ -727,10 +734,12 @@ class Broker:
                 continue
             run.current = step.id
             state["status"] = STEP_RUNNING
+            state["started_at"] = self.clock()
             self._journal(run)
             await self._safe_flow_update(run)
             result = await self._run_step(run, step.id, step.plan)
             state["result"] = result
+            state["ended_at"] = self.clock()
             if self._step_ok(step, result):
                 state["status"] = STEP_UNCHANGED if result.exit_code == step.unchanged_exit else STEP_OK
                 if state["status"] == STEP_OK:
@@ -789,10 +798,12 @@ class Broker:
                 self.audit.write("flow_failure_step", flow_id=run.id, step=sid, status=STEP_SKIPPED, note=why_not)
                 break
             run.current = sid
+            entry["started_at"] = self.clock()
             self._journal(run)
             await self._safe_flow_update(run)
             result = await self._run_step(run, sid, plan)
             entry["result"] = result
+            entry["ended_at"] = self.clock()
             entry["status"] = STEP_OK if not result.error and result.exit_code == 0 else STEP_FAILED
             self.audit.write("flow_failure_step", flow_id=run.id, step=sid, status=entry["status"],
                              fingerprint=plan.fingerprint, result=result.__dict__)
@@ -800,6 +811,8 @@ class Broker:
 
     def _finish_flow(self, run: FlowRun, status: Status, note: str = "") -> None:
         run.status = status
+        if run.started_at is not None:
+            run.finished_at = self.clock()
         if note:
             run.note = note
         run.current = ""
