@@ -100,20 +100,159 @@ def _step_line(n: int, step: StepPlan, steps_by_id: dict[str, int], status: str 
     return line
 
 
+def fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+
+
+def _groups(plan) -> list[tuple[str, list[StepPlan]]]:
+    """Consecutive steps on the same target form a group (a machine). A step without a target (a gate, a
+    general check) belongs to the group before it."""
+    groups: list[tuple[str, list[StepPlan]]] = []
+    for s in plan.steps:
+        if groups and (s.target == groups[-1][0] or not s.target):
+            groups[-1][1].append(s)
+        else:
+            groups.append((s.target, [s]))
+    return groups
+
+
+def _short(step: StepPlan, target: str) -> str:
+    if step.gate is not None:
+        return step.summary()
+    return " ".join([step.action] + [f"{k}={v}" for k, v in step.params.items() if not (target and v == target)])
+
+
+def _group_step_lines(run: FlowRun, steps: list[StepPlan], target: str, live: bool) -> list[str]:
+    lines = []
+    numbers = {s.id: i for i, s in enumerate(steps, 1)}
+    stopped = live and run.status in (Status.FAILED, Status.ABORTED, Status.ERROR)
+    ran = {f["id"]: f for f in run.failure_steps}
+    for i, s in enumerate(steps, 1):
+        state = run.steps[s.id]
+        st = state["status"] if live else ""
+        if stopped and st == "waiting":
+            st = STEP_SKIPPED  # it won't run now
+        kind = "⏸" if s.gate is not None else REVERT_MARK.get(s.revert.kind, " ")
+        mark = (STEP_MARK.get(st, "○" if st == "waiting" else " ") if live else " ")
+        line = f"{mark} {i} {kind} {_short(s, target)}"
+        if s.when_step in numbers:
+            line += f"   (only if step {numbers[s.when_step]} exits {'/'.join(map(str, s.when_exit))})"
+        elif s.when_gate in numbers:
+            line += f"   (only if step {numbers[s.when_gate]} is {'/'.join(s.when_choice)})"
+        if live and st == STEP_FAILED and state["result"] is not None:
+            line += f"   (exit {state['result'].exit_code})"
+        if state.get("choice"):
+            line += f"   → {state['choice']} ({state.get('chosen_by')})"
+        lines.append(line)
+        for h in s.on_failure:
+            if h.id in ran:
+                lines.append(f"      ↳ {STEP_MARK.get(ran[h.id]['status'], ' ')} because it failed: {_short(h, target)}")
+    handled = [(i, _short(s.on_failure[0], target)) for i, s in enumerate(steps, 1) if len(s.on_failure) == 1]
+    with_handlers = [s for s in steps if s.on_failure]
+    if handled and len(handled) == len(with_handlers) and len({h for _, h in handled}) == 1:
+        first, last = handled[0][0], handled[-1][0]
+        lines.append(f"If step {first}{f'-{last}' if last != first else ''} fails: {handled[0][1]}")
+    else:
+        for i, s in enumerate(steps, 1):
+            for h in s.on_failure:
+                lines.append(f"If step {i} fails: {_short(h, target)}")
+    return lines
+
+
+def _span(states: list[dict]) -> float | None:
+    starts = [x["started_at"] for x in states if x.get("started_at") is not None]
+    ends = [x["ended_at"] for x in states if x.get("ended_at") is not None]
+    return max(ends) - min(starts) if starts and ends else None
+
+
+def _group_status(run: FlowRun, steps: list[StepPlan], target: str = "") -> tuple[str, str, bool]:
+    """(mark, text, show its steps) for one machine's line."""
+    states = [run.steps[s.id] for s in steps]
+    sts = [x["status"] for x in states]
+    ran = {f["id"]: f for f in run.failure_steps}
+    if STEP_FAILED in sts:
+        n = sts.index(STEP_FAILED) + 1
+        failed = steps[n - 1]
+        took = _span(states)
+        text = f"failed at step {n} ({_short(failed, '').split()[0]})" + (f" after {fmt_duration(took)}" if took is not None else "")
+        done = [ran[h.id] for h in failed.on_failure if h.id in ran]
+        if done:
+            text += "; then ran " + ", ".join(f"{_short(h, '').split()[0]} {STEP_MARK.get(ran[h.id]['status'], '')}"
+                                             for h in failed.on_failure if h.id in ran)
+        return "✗", text, True
+    if any(x in (STEP_RUNNING, STEP_PAUSED) for x in sts):
+        n = next(i for i, x in enumerate(sts, 1) if x in (STEP_RUNNING, STEP_PAUSED))
+        return ("⏸" if sts[n - 1] == STEP_PAUSED else "⏳"), f"processing: step {n} of {len(steps)}", True
+    if all(x == "waiting" for x in sts):
+        if run.status in TERMINAL:
+            return "–", "not run (the flow stopped)", False
+        return "○", "pending", False
+    if "waiting" in sts:  # started, between steps
+        n = sts.index("waiting") + 1
+        return "⏳", f"processing: step {n} of {len(steps)}", True
+    took = _span(states)
+    text = "done" + (f" in {fmt_duration(took)}" if took is not None else "")
+    extra = [_short(s, target) for s, x in zip(steps, sts) if (s.when_step or s.when_gate) and x == STEP_OK]
+    if extra:
+        text += "; also ran: " + ", ".join(extra)
+    return "✓", text, False
+
+
+def _grouped_lines(run: FlowRun, groups: list[tuple[str, list[StepPlan]]]) -> list[str]:
+    lines: list[str] = []
+    if run.status is Status.PENDING:
+        shapes = {tuple(_short(s, t) for s in ss) + tuple(f"{_short(h, t)}" for s in ss for h in s.on_failure)
+                  for t, ss in groups}
+        if len(shapes) == 1:
+            lines.append(f"For each machine, in order: {', '.join(t for t, _ in groups)}")
+            lines += _group_step_lines(run, groups[0][1], groups[0][0], live=False)
+            lines.append("A machine whose step fails runs that step's failure steps; the flow stops there.")
+        else:
+            for t, ss in groups:
+                lines.append(f"{t}:")
+                lines += _group_step_lines(run, ss, t, live=False)
+        return lines
+    width = max(len(t) for t, _ in groups)
+    lines.append("Machines")
+    detail = None
+    for t, ss in groups:
+        mark, text, show = _group_status(run, ss, t)
+        lines.append(f"{mark} {t:<{width}}  {text}")
+        if show:
+            detail = (t, ss)
+    if detail is not None:
+        lines += ["", f"{'Now' if run.status not in TERMINAL else 'Where it stopped'}: {detail[0]}"]
+        lines += _group_step_lines(run, detail[1], detail[0], live=True)
+    return lines
+
+
 def render_flow_embed(run: FlowRun) -> discord.Embed:
     plan = run.plan
+    groups = _groups(plan)
+    grouped = len([t for t, _ in groups if t]) >= 2
     numbers = {s.id: i for i, s in enumerate(plan.steps, 1)}
-    lines = [_step_line(numbers[s.id], s, numbers, run.steps[s.id]["status"] if run.status is not Status.PENDING else "",
-                        run.steps[s.id]) for s in plan.steps]
+    if grouped:
+        lines = _grouped_lines(run, groups)
+    else:
+        lines = [_step_line(numbers[s.id], s, numbers, run.steps[s.id]["status"] if run.status is not Status.PENDING else "",
+                            run.steps[s.id]) for s in plan.steps]
     if plan.revert_on_failure:
         reverts = [f"{s.id}: {s.revert_plan.display if s.revert_plan else s.revert.kind}" for s in plan.steps
                    if s.revert.kind not in ("none", "transient")]
         lines.append("on failure: undo the completed steps, newest first" + (" (" + "; ".join(reverts) + ")" if reverts else ""))
     elif plan.on_failure:
         lines.append("on failure: " + "; ".join(s.summary() for s in plan.on_failure))
-    else:
+    elif not grouped:  # with machines, each step's own failure steps are shown with it
         lines.append("on failure: stop")
+    handler_ids = {h.id for st in plan.steps for h in st.on_failure}
     for f in run.failure_steps:
+        if grouped and f["id"] in handler_ids:
+            continue  # shown under its machine
         lines.append(f"{STEP_MARK.get(f['status'], ' ')}    {f['summary']}" + (f" - {f['note']}" if f.get("note") else ""))
     lines.append("↺ revertible  • read-only or transient  ⚠ irreversible  ⏸ pause for an answer")
     title = {Status.PENDING: "Flow request"}.get(run.status, "Flow")
@@ -130,6 +269,10 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
         embed.add_field(name="Params", value=code_block(" ".join(f"{k}={v}" for k, v in plan.params.items()), 500), inline=True)
     embed.add_field(name="Locks", value=", ".join(f"`{t}`" for t in plan.targets) or "none", inline=True)
     embed.add_field(name="Time limit", value=f"{plan.timeout_seconds // 60} min", inline=True)
+    if run.started_at is not None and run.finished_at is not None:
+        embed.add_field(name="Took", value=f"{fmt_duration(run.finished_at - run.started_at)} in total", inline=True)
+    elif run.started_at is not None:
+        embed.add_field(name="Started", value=f"<t:{int(run.started_at)}:R>", inline=True)
     embed.add_field(name="Fingerprint", value=f"`{plan.fingerprint}`", inline=True)
     if run.status is Status.PENDING:
         embed.add_field(name="Expires", value=f"<t:{int(run.expires_at)}:R>", inline=True)

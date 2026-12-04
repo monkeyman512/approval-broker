@@ -134,7 +134,7 @@ class StepHandlerBrokerTests(unittest.IsolatedAsyncioTestCase):
         ran = [(f["id"], f["status"], f["result"].stdout.strip()) for f in run.failure_steps]
         self.assertEqual(ran, [("rollback-b", "succeeded", "rollback host-b"), ("report", "succeeded", "hello report")])
         self.assertIn("because upgrade-b failed", run.failure_steps[0]["summary"])
-        self.assertIn("↳ if it fails: rollback host=host-b", render_flow_embed(run).description)
+        self.assertIn("↳ ✓ because it failed: rollback", render_flow_embed(run).description)
 
     async def test_success_runs_no_handlers(self):
         run = await self.run_fleet("0")
@@ -144,3 +144,85 @@ class StepHandlerBrokerTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GroupedMessageTests(unittest.TestCase):
+    """Flows over several machines: one line per machine with its time, then the current machine's steps."""
+
+    def setUp(self):
+        from approval_broker.broker import FlowRun
+        from approval_broker.executor import ExecResult
+        self.cfg, _ = make_config(extra=MACHINES)
+        self.plan = plan_flow(self.cfg, "fleet", {"code_b": "1"})
+        self.run = FlowRun("f1", self.plan, "r", "c", "agent", 1e9, 1e9 + 600)
+        self.ok = lambda code=0: ExecResult(code, "", "", False, 1.0)
+
+    def text(self):
+        return render_flow_embed(self.run).description
+
+    def fields(self):
+        return {f.name: f.value for f in render_flow_embed(self.run).fields}
+
+    def step(self, sid, status, start, end, code=0):
+        self.run.steps[sid].update(status=status, result=self.ok(code), started_at=start, ended_at=end)
+
+    def test_approval_shows_the_steps_once_for_each_machine(self):
+        from approval_broker.broker import FlowRun
+        same = FlowRun("f0", plan_flow(self.cfg, "fleet", {"code_b": "0"}), "r", "c", "agent", 1e9, 1e9 + 600)
+        self.assertIn("For each machine, in order: host-a, host-b", render_flow_embed(same).description)
+        text = self.text()  # code_b = 1: the machines' steps differ, so each is listed
+        self.assertIn("host-a:\n  1 ⚠ checkpoint\n  2 ⚠ upgrade code=0", text)
+        self.assertIn("host-b:\n  1 ⚠ checkpoint\n  2 ⚠ upgrade code=1", text)
+        self.assertIn("2 ⚠ upgrade code=", text)
+        self.assertIn("If step 2 fails: rollback", text)
+        self.assertNotIn("Machines", text)
+
+    def test_running_shows_machines_their_times_and_the_current_steps(self):
+        from approval_broker.broker import Status
+        self.run.status, self.run.started_at = Status.RUNNING, 1000.0
+        self.step("checkpoint-a", "succeeded", 1000.0, 1005.0)
+        self.step("upgrade-a", "succeeded", 1005.0, 1065.0)
+        self.step("checkpoint-b", "succeeded", 1065.0, 1070.0)
+        self.run.steps["upgrade-b"].update(status="running", started_at=1070.0)
+        text = self.text()
+        self.assertIn("✓ host-a  done in 1m 05s", text)
+        self.assertIn("⏳ host-b  processing: step 2 of 2", text)
+        self.assertIn("Now: host-b", text)
+        self.assertIn("If step 2 fails: rollback", text)
+        self.assertIn("<t:1000:R>", self.fields()["Started"])
+        self.assertNotIn("on failure: stop", text)
+
+    def test_failure_names_the_machine_its_time_and_what_ran(self):
+        from approval_broker.broker import Status
+        self.run.status, self.run.started_at, self.run.finished_at = Status.FAILED, 1000.0, 1110.0
+        self.step("checkpoint-a", "succeeded", 1000.0, 1005.0)
+        self.step("upgrade-a", "succeeded", 1005.0, 1065.0)
+        self.step("checkpoint-b", "succeeded", 1065.0, 1070.0)
+        self.step("upgrade-b", "failed", 1070.0, 1100.0, code=100)
+        self.run.failure_steps.append({"id": "rollback-b", "summary": "", "status": "succeeded", "result": self.ok(),
+                                       "started_at": 1100.0, "ended_at": 1110.0})
+        text = self.text()
+        self.assertIn("✗ host-b  failed at step 2 (upgrade) after 35s; then ran rollback ✓", text)
+        self.assertIn("Where it stopped: host-b", text)
+        self.assertIn("✗ 2 ⚠ upgrade code=1   (exit 100)", text)
+        self.assertIn("↳ ✓ because it failed: rollback", text)
+        self.assertEqual(self.fields()["Took"], "1m 50s in total")
+
+    def test_one_machine_flows_keep_the_step_list(self):
+        from .test_flows import ACTIONS, FLOWS
+        cfg, _ = make_config(extra=ACTIONS + FLOWS)
+        from approval_broker.broker import FlowRun
+        run = FlowRun("f2", plan_flow(cfg, "patch", {"host": "gpu-01", "code": "0"}), "r", "c", "agent", 1e9, 1e9 + 600)
+        text = render_flow_embed(run).description
+        self.assertNotIn("Machines", text)
+        self.assertIn("snap host=gpu-01", text)
+
+
+class TimingTests(StepHandlerBrokerTests):
+    async def test_flow_and_steps_record_their_times(self):
+        run = await self.run_fleet("0")
+        self.assertIsNotNone(run.started_at)
+        self.assertIsNotNone(run.finished_at)
+        for sid in ("checkpoint-a", "upgrade-a", "checkpoint-b", "upgrade-b"):
+            self.assertIsNotNone(run.steps[sid].get("started_at"), sid)
+            self.assertIsNotNone(run.steps[sid].get("ended_at"), sid)
