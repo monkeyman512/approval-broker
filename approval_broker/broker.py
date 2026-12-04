@@ -522,7 +522,7 @@ class Broker:
         self.audit.write("flow_approved", flow_id=run.id, user_id=user_id, fingerprint=run.plan.fingerprint)
         self._journal(run)
         self._spawn(self._execute_flow(run))
-        return f"Approved flow `{run.id}`; running now."
+        return f"Approved flow `{run.id}`. Its progress and result are on the flow's message, not in this reply."
 
     def deny_flow(self, flow_id: str, user_id: int) -> str:
         run = self._flow_decidable(flow_id, user_id)
