@@ -282,6 +282,9 @@ when = {gate = "evaluate", choice = ["revert"]}
 - A denied answer takes `on_timeout`, so the flow never stops halfway.
 - Choosing a choice and Deny ask for confirmation, like Abort. No code is needed: every choice was in the plan
   you approved.
+- `show = "<step id>"` puts that earlier step's output in the gate's message, labelled as coming from the broker,
+  not the agent. Use it when you decide on what a step found, such as a preview of a change: you read the step's
+  own output, not only the agent's summary of it.
 - Time spent waiting at a gate doesn't count against the flow's `timeout_minutes`.
 - Flows with gates can't be pre-approved, and a failure path can't contain a gate.
 

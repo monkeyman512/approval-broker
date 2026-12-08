@@ -60,6 +60,16 @@ action = "echo"
 params = {word = "kept"}
 when = {gate = "ask", choice = ["keep"]}
 
+[flows.shown]
+description = "The gate shows the preview step's output"
+[[flows.shown.steps]]
+id = "preview"
+action = "svc"
+params = {op = "restart", host = "gpu-01", unit = "a.service"}
+[[flows.shown.steps]]
+id = "go"
+gate = {choices = ["apply", "stop"], on_timeout = "stop", review = {apply = "block-deny"}, show = "preview"}
+
 [flows.quick]
 description = "Answers that need no review"
 [[flows.quick.steps]]
@@ -94,6 +104,8 @@ class GateConfigTests(unittest.TestCase):
             ('{choices = ["a"], on_timeout = "a", review = {z = "none"}}', "gate.review maps choices"),
             ('{choices = ["a"], on_timeout = "a", surprise = 1}', "unknown keys in gate"),
         ]
+        cases += [('{choices = ["a"], on_timeout = "a", show = "later"}', "gate.show must name an earlier step"),
+                  ('{choices = ["a"], on_timeout = "a", show = 3}', "gate.show must name an earlier step")]
         for gate, why in cases:
             with self.subTest(why):
                 with self.assertRaisesRegex(ConfigError, why):
@@ -109,6 +121,18 @@ class GateConfigTests(unittest.TestCase):
                         '[[flows.f.on_failure]]\nid = "g"\ngate = {choices = ["a"], on_timeout = "a"}\n')
         with self.assertRaisesRegex(ConfigError, "can't be pre-approved"):
             make_config(extra=ACTIONS + GATED + '[[preapproved]]\nname = "q"\nflow = "quick"\nparams = {}\n')
+
+    def test_show_must_be_an_earlier_action_step(self):
+        flow = ('[flows.f]\n[[flows.f.steps]]\nid = "first"\ngate = {choices = ["a"], on_timeout = "a"}\n'
+                '[[flows.f.steps]]\nid = "second"\ngate = {choices = ["a"], on_timeout = "a", show = "first"}\n')
+        with self.assertRaisesRegex(ConfigError, "gate.show must name an earlier step that runs an action"):
+            make_config(extra=ACTIONS + flow)
+        cfg, _ = make_config(extra=ACTIONS + GATED)
+        self.assertEqual(cfg.flows["shown"].steps[1].gate.show, "preview")
+        plan = plan_flow(cfg, "shown", {})
+        self.assertEqual(plan.view()["steps"][1]["gate"]["show"], "preview")
+        cfg2, _ = make_config(extra=ACTIONS + GATED.replace(', show = "preview"', ""))
+        self.assertNotEqual(plan.fingerprint, plan_flow(cfg2, "shown", {}).fingerprint)
 
     def test_the_plan_covers_the_gate(self):
         cfg, _ = make_config(extra=ACTIONS + GATED)
@@ -246,6 +270,36 @@ class GateBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("→ keep (agent, allowed by the approver)", render_flow_embed(run).description)
 
 
+    async def test_the_gate_shows_an_earlier_steps_output(self):
+        run = await self.start("shown")
+        self.assertEqual(run.gate["show"], {"step": "preview", "text": "svc restart gpu-01 a.service"})
+        self.assertEqual(run.gate_view()["show"]["step"], "preview")
+        embed = render_flow_embed(run)
+        field = next(f for f in embed.fields if f.name.startswith("Output of step preview"))
+        self.assertIn("(from the broker, not the agent)", field.name)
+        self.assertIn("svc restart gpu-01 a.service", field.value)
+        self.broker.answer_gate(run.id, "go", "apply", "the preview shows one change")
+        self.assertIn("Output of step preview", " ".join(f.name for f in render_flow_embed(run).fields))
+        self.broker.review_gate(run.id, "go", True, APPROVER)
+        await self.broker.drain()
+        self.assertEqual(run.steps["go"]["choice"], "apply")
+
+    def test_shown_output_is_bounded(self):
+        from approval_broker.executor import ExecResult
+        self.assertEqual(broker_mod.shown_output(None), "(that step didn't run)")
+        self.assertEqual(broker_mod.shown_output(ExecResult(0, "  \n", "", False, 0.1)), "(no output)")
+        long = broker_mod.shown_output(ExecResult(0, "x" * 5000, "", False, 0.1))
+        self.assertLessEqual(len(long), broker_mod.SHOW_LIMIT + 2)
+
+    async def test_a_long_flow_message_still_fits_discord(self):
+        from approval_broker.discord_bot import EMBED_LIMIT, fit_embed
+        import discord
+        embed = discord.Embed(title="t", description="```\n" + "step line\n" * 600 + "```")
+        embed.add_field(name="Reason", value="r" * 1000)
+        self.assertLessEqual(len(fit_embed(embed)), EMBED_LIMIT)
+        self.assertIn("shortened for Discord", embed.description)
+
+
 class GateClientTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         cfg, self.tmp = make_config(extra=ACTIONS + GATED)
@@ -290,3 +344,19 @@ class GateClientTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClientExitNoteTests(unittest.TestCase):
+    def test_a_failed_step_names_the_codes_its_flow_accepts(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("request_elevated_client", CLIENT)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        view = {"steps": [{"id": "fail-on-purpose", "ok_exit": [99]}, {"id": "ok", "ok_exit": [0]}]}
+        self.assertEqual(mod._exit_note(view, {"id": "fail-on-purpose", "status": "failed", "result": {"exit_code": 0}}),
+                         "exit 0, expected 99")
+        self.assertEqual(mod._exit_note(view, {"id": "ok", "status": "succeeded", "result": {"exit_code": 0}}), "exit 0")
+        self.assertEqual(mod._exit_note(view, {"id": "ok", "status": "failed", "result": {"exit_code": None}}),
+                         "exit None, expected 0")

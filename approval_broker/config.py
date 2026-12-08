@@ -131,6 +131,7 @@ class GateSpec:
     on_timeout: str
     review: dict[str, str]  # every choice -> its review mode
     review_seconds: int
+    show: str = ""  # an earlier action step whose output the gate's message shows (from the broker, not the agent)
 
 
 @dataclass(frozen=True)
@@ -478,10 +479,10 @@ def _parse_when(where: str, w, earlier: list[FlowStepSpec]) -> tuple[str, tuple[
     return w["step"], tuple(ex), "", ()
 
 
-def _parse_gate(where: str, g, policy: "Policy") -> GateSpec:
+def _parse_gate(where: str, g, policy: "Policy", earlier: list[FlowStepSpec] | None = None) -> GateSpec:
     if not isinstance(g, dict):
         raise ConfigError(f"{where}: gate must be a table")
-    unknown = set(g) - {"prompt", "choices", "timeout_minutes", "on_timeout", "review", "review_minutes"}
+    unknown = set(g) - {"prompt", "choices", "timeout_minutes", "on_timeout", "review", "review_minutes", "show"}
     if unknown:
         raise ConfigError(f"{where}: unknown keys in gate: {sorted(unknown)}")
     choices = g.get("choices")
@@ -495,6 +496,9 @@ def _parse_gate(where: str, g, policy: "Policy") -> GateSpec:
     if not isinstance(review, dict) or not set(review) <= set(choices) or not all(m in REVIEW_MODES for m in review.values()):
         raise ConfigError(f"{where}: gate.review maps choices to one of {REVIEW_MODES}")
     modes = {c: review.get(c, "none" if c == on_timeout else policy.gate_review) for c in choices}
+    show = g.get("show", "")
+    if not isinstance(show, str) or (show and not any(s.id == show and s.gate is None for s in (earlier or []))):
+        raise ConfigError(f"{where}: gate.show must name an earlier step that runs an action")
     return GateSpec(
         prompt=_str(g, "prompt", ""),
         choices=tuple(choices),
@@ -502,6 +506,7 @@ def _parse_gate(where: str, g, policy: "Policy") -> GateSpec:
         on_timeout=on_timeout,
         review=modes,
         review_seconds=_int(g, "review_minutes", policy.gate_review_minutes, 1) * 60,
+        show=show,
     )
 
 
@@ -519,7 +524,7 @@ def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str,
         unknown = set(t) - {"id", "gate", "when"}
         if unknown:
             raise ConfigError(f"{where}: a gate step has no {sorted(unknown)}")
-        gate = _parse_gate(where, t["gate"], policy or Policy())
+        gate = _parse_gate(where, t["gate"], policy or Policy(), earlier)
         when = _parse_when(where, t["when"], earlier) if "when" in t else ("", (), "", ())
         return FlowStepSpec(sid, "", {}, (0,), when[0], when[1], gate, when[2], when[3])
     unknown = set(t) - ({"id", "action", "params", "ok_exit"} | (set() if failure else {"when", "on_failure"}))

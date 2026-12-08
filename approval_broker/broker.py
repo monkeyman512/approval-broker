@@ -106,6 +106,19 @@ STEP_WAITING, STEP_RUNNING, STEP_OK, STEP_UNCHANGED, STEP_FAILED, STEP_SKIPPED, 
 GATE_POLL_SECONDS = 0.2  # how often a paused flow checks its deadlines (answers wake it at once)
 
 
+SHOW_LIMIT = 1800  # characters of a step's output a gate carries (Discord shows less; the API all of this)
+
+
+def shown_output(result: executor.ExecResult | None) -> str:
+    """What a gate shows of an earlier step: its standard output as the broker captured it (not the agent's words)."""
+    if result is None:
+        return "(that step didn't run)"
+    text = (result.stdout or "").strip() or "(no output)"
+    if len(text) > SHOW_LIMIT:
+        text = text[:SHOW_LIMIT].rstrip() + "\n…"
+    return text
+
+
 def _result_view(result: executor.ExecResult | None) -> dict | None:
     return result.__dict__.copy() if result else None
 
@@ -147,7 +160,7 @@ class FlowRun:
             return None
         return {"id": g["id"], "prompt": g["prompt"], "choices": g["choices"], "on_timeout": g["on_timeout"],
                 "deadline": g["deadline"], "phase": g["phase"], "answer": g.get("answer"),
-                "review_mode": g.get("review_mode"), "review_deadline": g.get("review_deadline")}
+                "review_mode": g.get("review_mode"), "review_deadline": g.get("review_deadline"), "show": g.get("show")}
 
     def view(self) -> dict:
         return {
@@ -646,6 +659,8 @@ class Broker:
         run.gate = {"id": step.id, "prompt": g_spec.prompt, "choices": list(g_spec.choices),
                     "on_timeout": g_spec.on_timeout, "deadline": now + g_spec.timeout_seconds, "phase": "waiting",
                     "answer": None}
+        if g_spec.show:
+            run.gate["show"] = {"step": g_spec.show, "text": shown_output(run.steps.get(g_spec.show, {}).get("result"))}
         run.current = step.id
         run.steps[step.id]["status"] = STEP_PAUSED
         run.steps[step.id]["started_at"] = now

@@ -62,7 +62,7 @@ Before switching, the preflight also runs:
 |---|---|
 | The ref must be a `vX.Y.Z` tag, and not older than the deployed one | Protect tags so only the approver can create them. A self-update can't be used to downgrade into an old bug. |
 | The config commit must be on `config_branch`, and a descendant of the deployed one | Self-updates only move forward. Going back is `rollback`, done by hand. |
-| Optional: the config commit must be the merge commit of a PR merged by `require_merged_by` (GitHub API) | Use it when the config repo's branch can't be protected (private repos on GitHub Free). |
+| Optional: the config commit, and **every first-parent commit since the deployed one**, must be the merge commit of a PR merged by `require_merged_by` (GitHub API) | Use it when the config repo's branch can't be protected (private repos on GitHub Free). Checking only the requested commit isn't enough there: a commit pushed straight to the branch would come along with the next real merge. At most 200 commits per update. |
 | A self-update that would change sudoers is refused (`allow_sudoers_change = false`) | Changes to root's rules get installed by hand, over SSH. |
 | Policy comes from the **running** config's `[update]` table, not the one being installed | A change that loosens these settings applies only from the next update, after it has itself been reviewed and deployed. |
 | The request file is read with `O_NOFOLLOW`. It must be a regular file owned by the broker user, at most 4 KB, with exact keys. Its content is never echoed. | It's written by a less-privileged user and read by root. |

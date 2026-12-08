@@ -47,6 +47,8 @@ class StepPlan:
         if self.gate is not None:
             g = self.gate
             d["gate"] = [g.prompt, g.choices, g.timeout_seconds, g.on_timeout, sorted(g.review.items()), g.review_seconds]
+            if g.show:
+                d["gate"].append(g.show)
         if self.on_failure:
             d["on_failure"] = [h.digest() for h in self.on_failure]
         return d
@@ -92,7 +94,8 @@ class FlowPlan:
             if s.gate is not None:
                 g = s.gate
                 out["gate"] = {"prompt": g.prompt, "choices": list(g.choices), "timeout_seconds": g.timeout_seconds,
-                               "on_timeout": g.on_timeout, "review": g.review, "review_seconds": g.review_seconds}
+                               "on_timeout": g.on_timeout, "review": g.review, "review_seconds": g.review_seconds,
+                               "show": g.show or None}
             return out
         return {"flow": self.flow, "params": self.params, "steps": [step(s) for s in self.steps],
                 "on_failure": "revert" if self.revert_on_failure else [step(s) for s in self.on_failure],

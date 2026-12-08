@@ -251,12 +251,22 @@ def _params(items: list[str]) -> dict:
     return params
 
 
+def _exit_note(view: dict, st: dict) -> str:
+    """'exit 0', or 'exit 0, expected 99' when a step failed on an exit code its flow doesn't accept."""
+    r = st.get("result") or {}
+    code = r.get("exit_code")
+    ok = next((s.get("ok_exit") for s in view.get("steps", []) if s.get("id") == st["id"]), None)
+    if st.get("status") == "failed" and ok and code not in ok:
+        return f"exit {code}, expected {'/'.join(str(c) for c in ok)}"
+    return f"exit {code}"
+
+
 def _flow_progress(view: dict, shown: dict) -> None:
     for st in view.get("step_status", []):
         if shown.get(st["id"]) != st["status"] and st["status"] != "waiting":
             shown[st["id"]] = st["status"]
             r = st.get("result") or {}
-            extra = f" (exit {r.get('exit_code')})" if r and st["status"] != "running" else ""
+            extra = f" ({_exit_note(view, st)})" if r and st["status"] != "running" else ""
             if st.get("choice"):
                 extra = f": {st['choice']} ({st.get('chosen_by')})"
             say(f"flow {view['id']}: step {st['id']} {st['status']}{extra}")
@@ -309,7 +319,7 @@ def _flow_finish(view: dict) -> int:
         r = st.get("result")
         if not r:
             continue
-        print(f"=== {st['id']} ({st['status']}, exit {r.get('exit_code')})")
+        print(f"=== {st['id']} ({st['status']}, {_exit_note(view, st)})")
         sys.stdout.write(r.get("stdout", ""))
         if r.get("stderr"):
             sys.stdout.write(r["stderr"])

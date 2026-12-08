@@ -46,6 +46,19 @@ def code_block(text: str, limit: int) -> str:
     return f"```\n{text}\n```"
 
 
+EMBED_LIMIT = 5900  # Discord refuses an embed over 6000 characters in total
+
+
+def fit_embed(embed: discord.Embed) -> discord.Embed:
+    """Shorten the step list (the description) if the whole message would be too long for Discord."""
+    over = len(embed) - EMBED_LIMIT
+    if over > 0 and embed.description:
+        body = embed.description.removeprefix("```\n").removesuffix("\n```")
+        keep = max(200, len(body) - over - 40)
+        embed.description = f"```\n{body[:keep].rstrip()}\n… (shortened for Discord)\n```"
+    return embed
+
+
 def render_embed(req: Request) -> discord.Embed:
     plan = req.plan
     embed = discord.Embed(
@@ -279,6 +292,9 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
     embed.add_field(name="From", value=f"`{run.caller or run.client}`", inline=True)
     g = run.gate
     if g is not None:
+        if g.get("show"):
+            embed.add_field(name=f"Output of step {g['show']['step']} (from the broker, not the agent)", inline=False,
+                            value=code_block(g["show"]["text"], 1000))
         if g["phase"] == "waiting":
             embed.add_field(name=f"⏸ Paused at {g['id']}: waiting for the agent's answer", inline=False,
                             value=code_block(g["prompt"] or "(no prompt)", 600)
@@ -304,7 +320,7 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
         embed.set_footer(text=f"Finished: {run.status.value}. Nothing more will run for this flow.")
     else:
         embed.set_footer(text="Abort lets the running step finish, then runs the failure path. It asks to confirm.")
-    return embed
+    return fit_embed(embed)
 
 
 class TotpModal(discord.ui.Modal):
