@@ -29,7 +29,8 @@ class FakeEnv(su.Env):
         self.notes = []
         self.unhealthy = lambda cfg: False
         self.preflight_fail = False
-        self.merged_by = ""
+        self.merged_by = ""  # one login for every commit, or {sha: login}
+        self.github_checked = []
         self.discord_down = False
         self.discord_required = []
 
@@ -70,7 +71,8 @@ class FakeEnv(su.Env):
         return "posted (fake)"
 
     def github_merged_by(self, repo, sha, token_file):
-        return self.merged_by
+        self.github_checked.append(sha)
+        return self.merged_by.get(sha, "") if isinstance(self.merged_by, dict) else self.merged_by
 
 
 class SelfUpdateTests(unittest.TestCase):
@@ -335,6 +337,39 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertIn("merged by: someone-else", self.latest()["error"])
         self.env.merged_by = "approver-login"
         self.assertEqual(self.self_update("v0.2.1", c2), 0)
+
+    def test_every_commit_since_the_deployed_one_must_be_a_merge(self):
+        token = self.tmp / "gh-token"
+        token.write_text("x")
+        extra = f'require_merged_by = "approver-login"\ngithub_repo = "o/site"\ngithub_token_file = "{token}"'
+        c1 = self.site_commit("Require merges", actions=["selftest"], update_extra=extra)
+        self.install("v0.2.0", c1)
+        pushed = self.site_commit("Pushed straight to main", actions=["selftest", "sneaky"], update_extra=extra)
+        merged = self.site_commit("A real merge on top", actions=["selftest", "sneaky", "two"], update_extra=extra)
+        self.env.merged_by = {merged: "approver-login"}
+        self.assertEqual(self.self_update("v0.2.1", merged), 65)
+        err = self.latest()["error"]
+        self.assertIn(f"config commit {pushed[:12]} (between the deployed {c1[:12]} and the requested {merged[:12]})", err)
+        self.assertIn("no PR found", err)
+        self.assertEqual(self.current()["config_commit"], c1)
+
+        self.env.merged_by = {merged: "approver-login", pushed: "approver-login"}
+        self.env.github_checked.clear()
+        self.assertEqual(self.self_update("v0.2.1", merged), 0)
+        self.assertEqual(sorted(self.env.github_checked), sorted([merged, pushed]))  # c1 (deployed) isn't checked again
+        self.assertIn("2 config commit(s), each the merge commit of a PR merged by approver-login", "\n".join(self.latest()["log"]))
+
+    def test_a_code_only_update_still_checks_the_deployed_commit(self):
+        token = self.tmp / "gh-token"
+        token.write_text("x")
+        extra = f'require_merged_by = "approver-login"\ngithub_repo = "o/site"\ngithub_token_file = "{token}"'
+        c1 = self.site_commit("Require merges", actions=["selftest"], update_extra=extra)
+        self.install("v0.2.0", c1)
+        self.env.merged_by = {c1: "approver-login"}
+        self.assertEqual(self.self_update("v0.2.1", c1), 0)
+        self.assertEqual(self.env.github_checked, [c1])
+        self.env.merged_by = {}
+        self.assertEqual(self.self_update("v0.2.2", c1), 65)
 
     def test_missing_token_and_unexpected_errors_still_produce_a_result(self):
         extra = f'require_merged_by = "approver-login"\ngithub_repo = "o/site"\ngithub_token_file = "{self.tmp}/missing"'

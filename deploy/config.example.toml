@@ -45,7 +45,8 @@ health_timeout_seconds = 120
 run_tests = true                      # run the release's unit tests before switching to it
 allow_sudoers_change = false          # a self-update that changes sudoers is refused; install those by hand
 # Optional, recommended when the config repo's main branch isn't protected (e.g. a private repo
-# on GitHub Free): the config commit must be the merge commit of a PR merged by this login.
+# on GitHub Free): the config commit, and every first-parent commit since the deployed one, must be
+# the merge commit of a PR merged by this login.
 # require_merged_by = "<your-github-login>"
 # github_repo = "<owner>/<config-repo>"
 # github_token_file = "/etc/approval-broker/github-token"   # fine-grained, read-only: Pull requests + Metadata

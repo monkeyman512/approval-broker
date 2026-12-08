@@ -190,7 +190,8 @@ def cmd_check_config(args) -> int:
             if s.gate is not None:
                 review = ", ".join(f"{c}: {m}" for c, m in s.gate.review.items())
                 print(f"      {s.id}: PAUSE [{' | '.join(s.gate.choices)}; {s.gate.on_timeout} after "
-                      f"{s.gate.timeout_seconds // 60} min; review {review}]{cond}")
+                      f"{s.gate.timeout_seconds // 60} min; review {review}]{cond}"
+                      + (f"; shows {s.gate.show}'s output" if s.gate.show else ""))
                 continue
             print(f"      {s.id}: {s.action} {' '.join(f'{k}={v}' for k, v in s.params.items())}{cond}")
             for h in s.on_failure:

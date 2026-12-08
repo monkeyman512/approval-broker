@@ -817,6 +817,32 @@ def config_changes(old: Path | None, new: Path) -> dict:
     }
 
 
+MAX_CHAIN = 200  # first-parent commits checked in one update (each is a GitHub API lookup)
+
+
+def check_merged_chain(env: Env, src: "Source", deployed: str, settings: Settings, result: "Result") -> None:
+    """Every first-parent commit after the deployed config commit, up to and including the requested one, must be
+    the merge commit of a PR merged by require_merged_by. Checking only the requested commit isn't enough where
+    the branch isn't protected: a commit pushed straight to it would come along with the next real merge."""
+    new = src.config_commit
+    chain: list[str] = []
+    if deployed and deployed != new:
+        out = env.git("-C", str(src.config_repo), "rev-list", "--first-parent", f"{deployed}..{new}").stdout
+        chain = out.split()
+    if new not in chain:
+        chain.insert(0, new)  # a code-only update (or the first install): still the requested commit itself
+    if len(chain) > MAX_CHAIN:
+        raise Rejected(f"{len(chain)} config commits since the deployed {deployed[:12]}; more than {MAX_CHAIN} to check "
+                       f"(install this one by hand)")
+    for sha in chain:
+        who = env.github_merged_by(settings.github_repo, sha, settings.github_token_file)
+        if who != settings.require_merged_by:
+            where = "" if sha == new else f" (between the deployed {deployed[:12]} and the requested {new[:12]})"
+            raise Rejected(f"config commit {sha[:12]}{where} is not the merge commit of a PR merged by "
+                           f"{settings.require_merged_by} (merged by: {who or 'no PR found'})")
+    result.log(f"{len(chain)} config commit(s), each the merge commit of a PR merged by {settings.require_merged_by}")
+
+
 def commit_log(env: Env, repo: Path, old: str, new: str) -> list[str]:
     if not old or old == new:
         return []
@@ -1229,11 +1255,7 @@ def cmd_run(env: Env, paths: Paths) -> int:
                     raise Rejected(f"config {src.config_commit[:12]} is not a descendant of the deployed "
                                    f"{cur['config_commit'][:12]}; self-updates only move forward")
             if settings.require_merged_by:
-                who = env.github_merged_by(settings.github_repo, src.config_commit, settings.github_token_file)
-                if who != settings.require_merged_by:
-                    raise Rejected(f"config commit {src.config_commit[:12]} is not the merge commit of a PR merged by "
-                                   f"{settings.require_merged_by} (merged by: {who or 'no PR found'})")
-                result.log(f"merge commit of a PR merged by {who}")
+                check_merged_chain(env, src, cur.get("config_commit", ""), settings, result)
             result.log(env.notify(cfg, f"[STARTED] self-update {result.id}: {describe_release(cur)} -> "
                                        f"{src.ref} + config {src.config_commit[:12]}"))
             apply(env, paths, src, settings, result, self_update=True)
