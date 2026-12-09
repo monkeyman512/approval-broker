@@ -1,0 +1,40 @@
+name: Release on merge
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tag and release the version a merged PR sets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          APPROVER: monkeyman512
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq "[.[] | select(.merged_at != null and .merge_commit_sha == \"$SHA\")][0].number // empty")
+          [ -n "$pr" ] || { echo "::error::$SHA isn't the merge commit of a PR: nothing released"; exit 1; }
+          who=$(gh api "repos/$REPO/pulls/$pr" --jq '.merged_by.login')
+          [ "$who" = "$APPROVER" ] || { echo "::error::PR #$pr was merged by $who, not $APPROVER: nothing released"; exit 1; }
+          read_file() { gh api "repos/$REPO/contents/$1?ref=$SHA" --jq .content | base64 -d; }
+          ver=$(read_file pyproject.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+          init=$(read_file approval_broker/__init__.py | sed -n 's/^__version__ = "\(.*\)"$/\1/p' | head -1)
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no X.Y.Z version in pyproject.toml"; exit 1; }
+          [ "$ver" = "$init" ] || { echo "::error::pyproject.toml says $ver, __init__.py says $init"; exit 1; }
+          tag="v$ver"
+          if gh api "repos/$REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "$tag already exists: PR #$pr didn't change the version, nothing to release"; exit 0
+          fi
+          latest=$(gh api "repos/$REPO/tags?per_page=100" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+          if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "$latest" "$tag" | sort -V | tail -1)" != "$tag" ]; then
+            echo "::error::$tag is older than $latest: nothing released"; exit 1
+          fi
+          title=$(gh api "repos/$REPO/pulls/$pr" --jq .title)
+          gh release create "$tag" --repo "$REPO" --target "$SHA" --title "$title" \
+            --notes "Released automatically when #$pr was merged by $who."
+          echo "Released $tag from PR #$pr"
