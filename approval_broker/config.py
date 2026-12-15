@@ -98,6 +98,7 @@ class ActionSpec:
     flow_only: bool = False  # only usable as a step of a flow, never requested on its own
     callers: tuple[str, ...] | None = None  # who may request it; None = no caller model (any client)
     lease_callers: tuple[str, ...] = ()  # who may use it under a lease (not built yet; a subset of callers)
+    output_limit_bytes: int | None = None  # per stream, returned to the requester; None = [policy] output_limit_bytes
 
     @property
     def is_updater(self) -> bool:
@@ -256,7 +257,9 @@ def _str(table: dict, key: str, default: str | None = None) -> str:
 
 
 ACTION_KEYS = {"description", "argv", "params", "run_as", "cwd", "timeout_seconds", "preapprovable", "revert",
-               "target", "restore_point", "unchanged_exit", "ok_exit", "flow_only", "callers", "lease_callers"}
+               "target", "restore_point", "unchanged_exit", "ok_exit", "flow_only", "callers", "lease_callers",
+               "output_limit_bytes"}
+MAX_ACTION_OUTPUT = 4 << 20   # an action may return more than [policy] allows (an export), but not without bound
 
 
 def _placeholders(text: str) -> set[str]:
@@ -373,6 +376,9 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
     unchanged = table.get("unchanged_exit")
     if unchanged is not None and (not isinstance(unchanged, int) or isinstance(unchanged, bool) or not 0 < unchanged < 256):
         raise ConfigError(f"action {name}: unchanged_exit must be an exit code from 1 to 255")
+    limit = table.get("output_limit_bytes")
+    if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or not 256 <= limit <= MAX_ACTION_OUTPUT):
+        raise ConfigError(f"action {name}: output_limit_bytes must be a whole number from 256 to {MAX_ACTION_OUTPUT}")
     return ActionSpec(
         name=name,
         description=_str(table, "description", ""),
@@ -390,6 +396,7 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
         flow_only=flags["flow_only"],
         callers=_names(f"action {name}: callers", table["callers"]) if "callers" in table else None,
         lease_callers=_names(f"action {name}: lease_callers", table["lease_callers"]) if "lease_callers" in table else (),
+        output_limit_bytes=limit,
     )
 
 

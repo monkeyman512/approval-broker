@@ -61,6 +61,33 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ["submitted", "approved", "finished"])
         self.assertIn((req.id, Status.SUCCEEDED), self.notifier.updates)
 
+    async def test_an_action_may_keep_more_output_than_the_policy(self):
+        extra = """
+[actions.count]
+description = "Count"
+argv = ["seq", "1", "1000"]
+timeout_seconds = 5
+revert = "none"
+output_limit_bytes = 8192
+[actions.count-default]
+description = "Count, the policy's limit"
+argv = ["seq", "1", "1000"]
+timeout_seconds = 5
+revert = "none"
+"""
+        self.cfg, self.tmp = make_config(extra=extra)
+        self.broker = Broker(self.cfg, self.guard, self.notifier, AuditLog(self.audit_path), clock=lambda: self.now[0])
+        big = await self.submit(action="count")
+        self.broker.approve(big.id, APPROVER, self.code())
+        self.now[0] += 30
+        small = await self.submit(action="count-default")
+        self.broker.approve(small.id, APPROVER, self.code())
+        await self.broker.drain()
+        self.assertEqual(big.result.stdout.split(), [str(i) for i in range(1, 1001)])   # 3,893 bytes, all kept
+        self.assertFalse(big.result.truncated)
+        self.assertEqual(len(small.result.stdout), 1024)                               # the policy's limit
+        self.assertTrue(small.result.truncated)
+
     async def test_wrong_code_keeps_request_pending(self):
         req = await self.submit(action="echo", params={"word": "x"})
         with self.assertRaises(DecisionError):

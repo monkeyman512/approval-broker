@@ -162,6 +162,10 @@ Four more keys support flows:
 | `restore_point = true` | it makes a restore point (a snapshot) for its target |
 | `unchanged_exit = N` | exit N means it succeeded but changed nothing, so it isn't reverted |
 
+One more key, for actions that return data (an export): `output_limit_bytes = N` keeps up to N bytes of each output
+stream for the requester instead of `[policy] output_limit_bytes` (256 bytes to 4 MiB). Results are held in the
+broker's memory until they expire, and a gate shows at most 1,800 characters of a step's output either way.
+
 ## Flows
 
 A flow is a reviewed sequence of existing actions, approved **once**. Claude picks a flow and fills in its
