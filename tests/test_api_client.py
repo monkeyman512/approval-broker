@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from .test_totp import KEY
 
 CLIENT = str(Path(__file__).resolve().parent.parent / "client" / "request-elevated")
 TOKEN = "test-token"
+SPOOL_BIG = "head -c 50000 /dev/zero | tr '\\0' a; echo; echo the end; echo warn >&2"
 
 
 class ApiClientTests(unittest.IsolatedAsyncioTestCase):
@@ -97,6 +99,33 @@ class ApiClientTests(unittest.IsolatedAsyncioTestCase):
         out, err = await asyncio.wait_for(proc.communicate(), 20)
         self.assertEqual(proc.returncode, 3)
         self.assertIn(b"oops", err)
+
+    async def test_client_says_how_to_get_the_rest_and_fetches_it(self):
+        proc = await self.client("run", "--raw", "--reason", "test", "--", "sh", "-c", SPOOL_BIG)
+        rid = await self.wait_for_posted()
+        self.broker.approve(rid, APPROVER, totp(KEY, __import__("time").time()))
+        out, err = await asyncio.wait_for(proc.communicate(), 20)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(len(out), 1024)
+        self.assertIn(f"all of it: request-elevated output {rid}".encode(), err)
+        self.assertIn(b"stdout 50,009 bytes", err)
+
+        workdir = Path(tempfile.mkdtemp(prefix="ab-out-"))
+        fetch = await asyncio.create_subprocess_exec(
+            sys.executable, CLIENT, "output", rid, env=self.env, cwd=workdir,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        _, ferr = await asyncio.wait_for(fetch.communicate(), 20)
+        self.assertEqual(fetch.returncode, 0, ferr)
+        full = (workdir / f"request-elevated-{rid}.stdout").read_bytes()
+        self.assertEqual(len(full), 50009)
+        self.assertTrue(full.endswith(b"the end\n"))
+        self.assertEqual((workdir / f"request-elevated-{rid}.stderr").read_bytes(), b"warn\n")
+
+        # Another caller's token can't read it (without [callers] there is one shared token, so check the 404 path).
+        missing = await self.client("output", "ffffffffffff", "--out", "-")
+        _, merr = await missing.communicate()
+        self.assertEqual(missing.returncode, 65)
+        self.assertIn(b"404", merr)
 
     async def test_denied(self):
         proc = await self.client("run", "--action", "echo", "-p", "word=x", "--reason", "test")
