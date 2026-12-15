@@ -30,6 +30,21 @@ class ConfigTests(unittest.TestCase):
                 description = "no pattern"
             """)
 
+    def test_output_limit_is_bounded(self):
+        body = """
+            [discord]
+            channel_id = 1
+            approver_user_ids = [1]
+            [actions.x]
+            argv = ["echo", "hi"]
+            revert = "none"
+            output_limit_bytes = {limit}
+        """
+        self.assertEqual(self._load(body.format(limit=1 << 20)).actions["x"].output_limit_bytes, 1 << 20)
+        for bad in ("100", "8388608", "true", '"big"'):
+            with self.assertRaisesRegex(ConfigError, "output_limit_bytes", msg=bad):
+                self._load(body.format(limit=bad))
+
     def test_placeholders_must_match_params(self):
         with self.assertRaises(ConfigError):
             self._load("""

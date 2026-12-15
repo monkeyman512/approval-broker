@@ -395,11 +395,16 @@ class Broker:
 
     # ----- execution and expiry ---------------------------------------
 
+    def output_limit(self, plan) -> int:
+        """Bytes of output (per stream) kept for the requester: the action's own limit, else the policy's."""
+        spec = self.cfg.actions.get(plan.action) if plan.kind == "action" else None
+        return (spec.output_limit_bytes if spec and spec.output_limit_bytes else None) or self.cfg.policy.output_limit_bytes
+
     async def _execute(self, req: Request) -> None:
         req.status = Status.RUNNING
         await self._safe_update(req)
         try:
-            result = await self.runner(req.plan, self.cfg.policy.output_limit_bytes)
+            result = await self.runner(req.plan, self.output_limit(req.plan))
         except Exception as e:  # noqa: BLE001
             log.exception("execution of %s crashed", req.id)
             result = executor.ExecResult(None, "", "", False, 0.0, f"broker error: {e}")
@@ -708,7 +713,7 @@ class Broker:
 
     async def _run_step(self, run: FlowRun, step_id: str, plan: CommandPlan) -> executor.ExecResult:
         try:
-            return await self.runner(plan, self.cfg.policy.output_limit_bytes)
+            return await self.runner(plan, self.output_limit(plan))
         except Exception as e:  # noqa: BLE001
             log.exception("step %s of flow %s crashed", step_id, run.id)
             return executor.ExecResult(None, "", "", False, 0.0, f"broker error: {e}")
