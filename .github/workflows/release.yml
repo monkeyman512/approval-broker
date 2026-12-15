@@ -9,7 +9,9 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Tag and release the version a merged PR sets
+      # The protect-release-tags ruleset lets only Dustin create v* tags, so this makes a DRAFT release (a draft
+      # creates no tag). Publishing it on GitHub creates the tag, as Dustin: one click, the same as approving.
+      - name: Draft the release of the version a merged PR sets
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -30,11 +32,16 @@ jobs:
           if gh api "repos/$REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
             echo "$tag already exists: PR #$pr didn't change the version, nothing to release"; exit 0
           fi
+          draft=$(gh api "repos/$REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\" and .draft) | .html_url" | head -1)
+          if [ -n "$draft" ]; then
+            echo "A draft of $tag is already waiting to be published: $draft"; exit 0
+          fi
           latest=$(gh api "repos/$REPO/tags?per_page=100" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
           if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "$latest" "$tag" | sort -V | tail -1)" != "$tag" ]; then
             echo "::error::$tag is older than $latest: nothing released"; exit 1
           fi
           title=$(gh api "repos/$REPO/pulls/$pr" --jq .title)
-          gh release create "$tag" --repo "$REPO" --target "$SHA" --title "$title" \
-            --notes "Released automatically when #$pr was merged by $who."
-          echo "Released $tag from PR #$pr"
+          url=$(gh release create "$tag" --repo "$REPO" --draft --target "$SHA" --title "$title" \
+            --notes "Drafted automatically when #$pr was merged by $who. Publishing it creates the tag $tag on $SHA.")
+          echo "Drafted $tag from PR #$pr: publish it at $url"
+          echo "Draft release **$tag** (PR #$pr) is ready: [publish it]($url) to create the tag." >> "$GITHUB_STEP_SUMMARY"
