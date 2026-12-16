@@ -22,6 +22,7 @@ from .audit import AuditLog
 from .commands import CommandPlan, RequestError, plan_action, plan_raw
 from .config import PLACEHOLDER_RE, Config
 from .flows import FlowPlan, StepPlan, plan_flow
+from .spool import Spool, key_for
 from .totp import TotpGuard
 
 log = logging.getLogger(__name__)
@@ -196,7 +197,7 @@ class Notifier(Protocol):
     # Flows: async def post_flow(run), update_flow(run), announce_flow(run); async def notice(text)
 
 
-Runner = Callable[[CommandPlan, int], Awaitable[executor.ExecResult]]
+Runner = Callable[..., Awaitable[executor.ExecResult]]  # (plan, output_limit, spool=None, spool_limit=0)
 
 
 class Broker:
@@ -217,6 +218,9 @@ class Broker:
         self.runner = runner
         self.requests: dict[str, Request] = {}
         self.flows: dict[str, FlowRun] = {}
+        pol = cfg.policy
+        self.spool = Spool(cfg.state_dir / "output", pol.output_spool_bytes, pol.output_spool_days,
+                           pol.output_spool_total_bytes, clock)
         self._recent: collections.deque[float] = collections.deque()
         self._recent_pre: collections.deque[float] = collections.deque()
         self._tasks: set[asyncio.Task] = set()
@@ -400,11 +404,34 @@ class Broker:
         spec = self.cfg.actions.get(plan.action) if plan.kind == "action" else None
         return (spec.output_limit_bytes if spec and spec.output_limit_bytes else None) or self.cfg.policy.output_limit_bytes
 
+    async def _spooled_run(self, plan, key: str, caller: str) -> executor.ExecResult:
+        """Run a plan; its full output stays in the spool under `key` when there is more than the inline part."""
+        folder = self.spool.open(key, caller)
+        extra = {"spool": folder, "spool_limit": self.spool.limit} if folder is not None else {}
+        result: executor.ExecResult | None = None
+        try:
+            result = await self.runner(plan, self.output_limit(plan), **extra)
+            return result
+        finally:
+            if folder is not None:
+                self.spool.settle(key, kept=result is not None and result.spooled)
+
+    def _audit_result(self, result: executor.ExecResult) -> dict:
+        """What the audit log keeps of a result: at most the policy's inline limit per stream (an action may
+        return far more, an export); the full size is recorded, and the full text is in the spool for a while."""
+        out = result.__dict__.copy()
+        limit = self.cfg.policy.output_limit_bytes
+        for name in ("stdout", "stderr"):
+            if len(out.get(name) or "") > limit:
+                out[name] = out[name][:limit]
+                out["audit_trimmed"] = True
+        return out
+
     async def _execute(self, req: Request) -> None:
         req.status = Status.RUNNING
         await self._safe_update(req)
         try:
-            result = await self.runner(req.plan, self.output_limit(req.plan))
+            result = await self._spooled_run(req.plan, key_for(req.id), req.caller)
         except Exception as e:  # noqa: BLE001
             log.exception("execution of %s crashed", req.id)
             result = executor.ExecResult(None, "", "", False, 0.0, f"broker error: {e}")
@@ -420,7 +447,7 @@ class Broker:
         req.done.set()
         audit = {"request_id": req.id, "status": status.value, "note": req.note}
         if req.result:
-            audit["result"] = req.result.__dict__
+            audit["result"] = self._audit_result(req.result)
         self.audit.write("finished", **audit)
         if req.preapproved_by:
             rule = next((r for r in self.cfg.preapproved if r.name == req.preapproved_by), None)
@@ -446,6 +473,10 @@ class Broker:
     async def expire_loop(self, interval: float = 5.0) -> None:
         while True:
             self.expire_due()
+            try:
+                self.spool.prune()
+            except Exception:  # noqa: BLE001
+                log.exception("output spool: pruning failed")
             await asyncio.sleep(interval)
 
     async def _safe_announce(self, req: Request) -> None:
@@ -711,9 +742,9 @@ class Broker:
         return not result.error and result.exit_code is not None and (
             result.exit_code in step.ok_exit or result.exit_code == step.unchanged_exit)
 
-    async def _run_step(self, run: FlowRun, step_id: str, plan: CommandPlan) -> executor.ExecResult:
+    async def _run_step(self, run: FlowRun, step_id: str, plan: CommandPlan, failure: bool = False) -> executor.ExecResult:
         try:
-            return await self.runner(plan, self.output_limit(plan))
+            return await self._spooled_run(plan, key_for(run.id, step_id, failure), run.caller)
         except Exception as e:  # noqa: BLE001
             log.exception("step %s of flow %s crashed", step_id, run.id)
             return executor.ExecResult(None, "", "", False, 0.0, f"broker error: {e}")
@@ -769,7 +800,7 @@ class Broker:
                 run.failed_step = step.id
                 stop = f"step {step.id} failed" + (f": {result.error}" if result.error else f" (exit {result.exit_code})")
             self.audit.write("flow_step", flow_id=run.id, step=step.id, status=state["status"],
-                             fingerprint=step.plan.fingerprint, result=result.__dict__)
+                             fingerprint=step.plan.fingerprint, result=self._audit_result(result))
             run.current = ""
             if stop:
                 break
@@ -821,12 +852,12 @@ class Broker:
             entry["started_at"] = self.clock()
             self._journal(run)
             await self._safe_flow_update(run)
-            result = await self._run_step(run, sid, plan)
+            result = await self._run_step(run, sid, plan, failure=True)
             entry["result"] = result
             entry["ended_at"] = self.clock()
             entry["status"] = STEP_OK if not result.error and result.exit_code == 0 else STEP_FAILED
             self.audit.write("flow_failure_step", flow_id=run.id, step=sid, status=entry["status"],
-                             fingerprint=plan.fingerprint, result=result.__dict__)
+                             fingerprint=plan.fingerprint, result=self._audit_result(result))
             run.current = ""
 
     def _finish_flow(self, run: FlowRun, status: Status, note: str = "") -> None:

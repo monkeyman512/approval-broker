@@ -202,6 +202,9 @@ class Policy:
     totp_max_failures: int = 5
     totp_lockout_seconds: int = 900
     output_limit_bytes: int = 16000
+    output_spool_bytes: int = 8 << 20  # per stream kept on disk in full, fetchable later; 0 = no spool
+    output_spool_days: int = 7
+    output_spool_total_bytes: int = 512 << 20
     max_reason_chars: int = 1000
     max_command_chars: int = 1500
     max_preapproved_per_hour: int = 120
@@ -259,6 +262,7 @@ def _str(table: dict, key: str, default: str | None = None) -> str:
 ACTION_KEYS = {"description", "argv", "params", "run_as", "cwd", "timeout_seconds", "preapprovable", "revert",
                "target", "restore_point", "unchanged_exit", "ok_exit", "flow_only", "callers", "lease_callers",
                "output_limit_bytes"}
+MAX_SPOOL_BYTES = 64 << 20   # per stream on the broker's disk
 MAX_ACTION_OUTPUT = 4 << 20   # an action may return more than [policy] allows (an export), but not without bound
 
 
@@ -731,11 +735,18 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         totp_max_failures=_int(pol, "totp_max_failures", 5, 1),
         totp_lockout_seconds=_int(pol, "totp_lockout_seconds", 900, 0),
         output_limit_bytes=_int(pol, "output_limit_bytes", 16000, 256),
+        output_spool_bytes=_int(pol, "output_spool_bytes", 8 << 20, 0),
+        output_spool_days=_int(pol, "output_spool_days", 7, 1),
+        output_spool_total_bytes=_int(pol, "output_spool_total_bytes", 512 << 20, 0),
         max_reason_chars=_int(pol, "max_reason_chars", 1000, 1),
         max_command_chars=_int(pol, "max_command_chars", 1500, 16),
         max_preapproved_per_hour=_int(pol, "max_preapproved_per_hour", 120, 1),
         untrusted_paths=tuple(os.path.normpath(p) for p in untrusted),
     )
+    if policy.output_spool_bytes > MAX_SPOOL_BYTES:
+        raise ConfigError(f"policy.output_spool_bytes must be at most {MAX_SPOOL_BYTES}")
+    if policy.output_spool_total_bytes < policy.output_spool_bytes * 2:
+        raise ConfigError("policy.output_spool_total_bytes must hold at least one command's two streams")
     callers = _parse_callers(data.get("callers"))
     default_callers = _names("policy.default_callers", pol.get("default_callers", []))
     if default_callers and not callers:

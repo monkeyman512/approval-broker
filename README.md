@@ -164,7 +164,8 @@ Four more keys support flows:
 
 One more key, for actions that return data (an export): `output_limit_bytes = N` keeps up to N bytes of each output
 stream for the requester instead of `[policy] output_limit_bytes` (256 bytes to 4 MiB). Results are held in the
-broker's memory until they expire, and a gate shows at most 1,800 characters of a step's output either way.
+broker's memory until they expire, and a gate shows at most 1,800 characters of a step's output either way. The audit
+log keeps at most the policy's limit of each stream (with the full size); anything longer is in the output spool.
 
 ## Flows
 
@@ -348,12 +349,21 @@ request-elevated update-status <update-id> --wait  # follow a self-update throug
 request-elevated flow run <flow> -p key=value --reason "..."
 request-elevated flow status <id> --wait
 request-elevated flow answer <id> --gate <gate> --choice <choice> --reason "..."
+request-elevated output <id>                       # all of a result that was cut short (saved to files)
+request-elevated output <flow-id> --step <step>    # the same for a flow step (--failure: a failure-path step)
 ```
 
 `run` waits for your decision, prints the command's stdout and stderr, and exits
 with the command's own exit code. Other exit codes: 77 denied, 78 expired,
 65 rejected, 66 this caller may not use it, 69 broker unavailable (or a wrong
 token), 70 the command failed to start or timed out.
+
+When a result is longer than `[policy] output_limit_bytes` (or the action's own limit), `run` and `flow status` show
+the first part and say how much there was. The broker keeps each stream in full (up to `output_spool_bytes`, 8 MiB by
+default) for `output_spool_days` (7); `request-elevated output <id>` saves it to `request-elevated-<id>.stdout` and
+`.stderr` in the current folder (`--out FILE`, or `--out -` for stdout). It runs nothing again, so it needs no decision,
+and only the caller that asked can read it. The audit log keeps at most `output_limit_bytes` of each stream with the
+full size; the full text lives only in the spool.
 
 See `docs/claude-usage.md` for text to put in the agent's instructions.
 
@@ -367,6 +377,8 @@ See `docs/claude-usage.md` for text to put in the agent's instructions.
 | POST | `/v1/flows` | `{"flow": "...", "params": {...}, "reason": "..."}` |
 | GET | `/v1/flows/{id}?wait=N` | long-poll for the next step, a pause, or the end |
 | POST | `/v1/flows/{id}/answer` | `{"gate": "...", "choice": "...", "reason": "..."}` (the agent's answer at a pause) |
+| GET | `/v1/requests/{id}/output?stream=stdout\|stderr&offset=N&length=N` | a cut-short result in full, from the spool: raw bytes, size in `X-Total-Bytes` (up to 4 MiB per call) |
+| GET | `/v1/flows/{id}/steps/{step}/output?stream=…&offset=N[&failure=1]` | the same for a flow step |
 | GET | `/v1/updates/{id or latest}?wait=N` | self-update results (read-only) |
 
 Who may ask is decided by `[callers]` (address plus token), or, without it, the

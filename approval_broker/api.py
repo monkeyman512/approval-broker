@@ -21,13 +21,15 @@ import json
 
 from aiohttp import web
 
-from . import selfupdate
+from . import selfupdate, spool
 from .broker import Broker, Forbidden, RateLimited, Unavailable
 from .commands import RequestError
 
 LOCAL = "@local"  # loopback: the full action list, nothing else
 
 MAX_WAIT_SECONDS = 55
+OUTPUT_CHUNK_DEFAULT = 1 << 20   # bytes of spooled output per call, unless asked for less or more
+OUTPUT_CHUNK_MAX = 4 << 20
 # On stop, wait this long for in-flight requests. Long-polls last up to MAX_WAIT_SECONDS, and
 # aiohttp's default (60s) outlasts systemd's TimeoutStopSec, so every restart with a waiting
 # client ended in SIGKILL. Clients retry or report the broker as unavailable.
@@ -265,12 +267,50 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
             return _error(409 if "isn't waiting" in str(e) or "already has" in str(e) else 400, str(e))
         return web.json_response(run.view())
 
+    async def _output(request: web.Request, key: str) -> web.Response:
+        """Spooled output: raw bytes of one stream from `offset`, with its full size in X-Total-Bytes."""
+        try:
+            offset = int(request.query.get("offset", "0"))
+            length = int(request.query.get("length", str(OUTPUT_CHUNK_DEFAULT)))
+        except ValueError:
+            return _error(400, "offset and length must be whole numbers")
+        if offset < 0 or not 0 < length <= OUTPUT_CHUNK_MAX:
+            return _error(400, f"offset must be >= 0 and length from 1 to {OUTPUT_CHUNK_MAX}")
+        stream = request.query.get("stream", "stdout")
+        if stream not in spool.STREAMS:
+            return _error(400, f"stream must be one of {', '.join(spool.STREAMS)}")
+        try:
+            data, total = broker.spool.read(key, stream, request["caller"], offset, length)
+        except spool.NotFound:
+            return _error(404, "no spooled output for that (it was short enough to be shown in full, it has expired, "
+                               "or it isn't yours)")
+        if offset == 0:
+            broker.audit.write("output_read", key=key, stream=stream, caller=request["caller"] or None, size=total)
+        return web.Response(body=data, content_type="application/octet-stream",
+                            headers={"X-Total-Bytes": str(total), "X-Offset": str(offset)})
+
+    async def request_output(request: web.Request) -> web.Response:
+        rid = request.match_info["id"]
+        if not spool.KEY_RE.fullmatch(rid) or "." in rid:
+            return _error(400, "unknown request ID")
+        return await _output(request, rid)
+
+    async def flow_output(request: web.Request) -> web.Response:
+        fid, step = request.match_info["id"], request.match_info["step"]
+        failure = request.query.get("failure", "") in ("1", "true", "yes")
+        key = spool.key_for(fid, step, failure)
+        if not spool.KEY_RE.fullmatch(key):
+            return _error(400, "unknown flow ID or step")
+        return await _output(request, key)
+
     app = web.Application(middlewares=[auth], client_max_size=64 * 1024)
     app.router.add_get("/v1/actions", list_actions)
     app.router.add_post("/v1/requests", submit)
     app.router.add_get("/v1/requests/{id}", status)
+    app.router.add_get("/v1/requests/{id}/output", request_output)
     app.router.add_post("/v1/flows", submit_flow)
     app.router.add_get("/v1/flows/{id}", flow_status)
+    app.router.add_get("/v1/flows/{id}/steps/{step}/output", flow_output)
     app.router.add_post("/v1/flows/{id}/answer", flow_answer)
     app.router.add_get("/v1/updates/{id}", update_status)
     return app

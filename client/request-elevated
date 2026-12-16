@@ -15,6 +15,8 @@ Examples:
   request-elevated flow run patch-vm -p guest=gpu-01 --reason "..."   # one approval for every step
   request-elevated flow status <flow-id> --wait
   request-elevated flow answer <flow-id> --gate evaluate --choice keep --reason "what you found"
+  request-elevated output <id>             # all of a request's output, when it was cut short (saved to a file)
+  request-elevated output <flow-id> --step apply   # all of a flow step's output
 
 Exit codes: the command's own exit code when it ran; 77 denied; 78 expired;
 65 request rejected; 66 this caller may not use it (403); 69 broker unavailable, wrong token or error; 70 command
@@ -75,6 +77,35 @@ def call(base: str, token: str, method: str, path: str, body: dict | None = None
         raise BrokerError(f"cannot reach broker at {base}: {e}", EX_UNAVAILABLE) from None
 
 
+def call_raw(base: str, token: str, path: str, timeout: float = 70) -> tuple[bytes, dict]:
+    """GET returning raw bytes (spooled output) and the response headers."""
+    req = urllib.request.Request(base.rstrip("/") + path, method="GET")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(), dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.load(e).get("error", e.reason)
+        except Exception:  # noqa: BLE001
+            message = e.reason
+        code = EX_DATAERR if e.code in (400, 404, 409) else EX_NOINPUT if e.code == 403 else EX_UNAVAILABLE
+        raise BrokerError(f"broker returned {e.code}: {message}", code) from None
+    except (urllib.error.URLError, OSError) as e:
+        raise BrokerError(f"cannot reach broker at {base}: {e}", EX_UNAVAILABLE) from None
+
+
+def _cut_note(result: dict, fetch: str) -> str:
+    """One line on output the broker cut short, and how to get all of it."""
+    sizes = ", ".join(f"{name} {result.get(name + '_bytes', 0):,} bytes" for name in ("stdout", "stderr")
+                      if result.get(name + "_bytes", 0) > len((result.get(name) or "").encode()))
+    if result.get("spooled"):
+        return f"output cut short here ({sizes} in full); all of it: {fetch}" + (
+            f" (incomplete: {result['spool_error']})" if result.get("spool_error") else "")
+    return "output was truncated by the broker" + (f" ({sizes} in full; not kept)" if sizes else "")
+
+
 def say(msg: str) -> None:
     print(f"request-elevated: {msg}", file=sys.stderr, flush=True)
 
@@ -101,7 +132,7 @@ def finish(view: dict) -> int:
         sys.stdout.write(result.get("stdout", ""))
         sys.stderr.write(result.get("stderr", ""))
         if result.get("truncated"):
-            say("output was truncated by the broker")
+            say(_cut_note(result, f"request-elevated output {view['id']}"))
     if status in ("succeeded", "failed"):
         if result and result.get("error"):
             say(result["error"])
@@ -325,6 +356,11 @@ def _flow_finish(view: dict) -> int:
             sys.stdout.write(r["stderr"])
         if r.get("error"):
             print(f"[{r['error']}]")
+        if r.get("truncated"):
+            fetch = f"request-elevated output {view['id']} --step {st['id']}"
+            if st in view.get("failure_status", []):
+                fetch += " --failure"
+            print(f"[{_cut_note(r, fetch)}]")
     status = view["status"]
     if view.get("note"):
         say(f"flow {view['id']}: {view['note']}")
@@ -383,6 +419,37 @@ def cmd_flow_answer(args) -> int:
     return 0
 
 
+def cmd_output(args) -> int:
+    """Fetch spooled output in chunks into a file (default) or stdout (--out -)."""
+    if args.step:
+        base_path = f"/v1/flows/{args.id}/steps/{args.step}/output?" + ("failure=1&" if args.failure else "")
+        name = f"{args.id}-{args.step}{'-failure' if args.failure else ''}"
+    else:
+        base_path = f"/v1/requests/{args.id}/output?"
+        name = args.id
+    streams = ("stdout", "stderr") if args.stream == "both" else (args.stream,)
+    for stream in streams:
+        target = args.out if args.out else f"request-elevated-{name}.{stream}"
+        if args.out and args.out != "-" and len(streams) > 1:
+            target = f"{args.out}.{stream}"
+        out = sys.stdout.buffer if target == "-" else open(target, "xb")
+        try:
+            offset, total = 0, None
+            while total is None or offset < total:
+                data, headers = call_raw(args.url, args.token, f"{base_path}stream={stream}&offset={offset}")
+                total = int(headers.get("X-Total-Bytes", "0"))
+                if not data:
+                    break
+                out.write(data)
+                offset += len(data)
+        finally:
+            if out is not sys.stdout.buffer:
+                out.close()
+        if target != "-":
+            say(f"{stream}: {offset:,} bytes saved to {target}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="request-elevated", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", default=os.environ.get("APPROVAL_BROKER_URL", ""))
@@ -404,6 +471,13 @@ def main() -> int:
     p.add_argument("--max-wait", type=float, default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
+    p = sub.add_parser("output", help="all of a request's or flow step's output, when the result was cut short")
+    p.add_argument("id", help="request ID, or flow ID with --step")
+    p.add_argument("--step", help="the flow step whose output to fetch")
+    p.add_argument("--failure", action="store_true", help="the step is on the flow's failure path")
+    p.add_argument("--stream", choices=("stdout", "stderr", "both"), default="both")
+    p.add_argument("--out", help="file to write (default: request-elevated-<id>.<stream> here; - for stdout)")
+    p.set_defaults(func=cmd_output)
     p = sub.add_parser("update-status", help="show (or wait for) a self-update of the broker")
     p.add_argument("id", nargs="?", help="update ID printed by the self-update action (default: latest)")
     p.add_argument("--wait", action="store_true", help="wait until it finishes, through the broker's restart")

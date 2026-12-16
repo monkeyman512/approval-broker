@@ -35,6 +35,9 @@ broker. A human approves each request in Discord with a one-time code.
   it with `request-elevated flow status ID --wait`. Pick the choice your results support; the approver may
   review it. Without an answer in time the flow takes its safe default.
 - 66 means this host may not use that action or flow. Don't look for another way to do it.
+- When a result says "output cut short here ... all of it: request-elevated output ...", run that command to
+  save the full output to files, then search them (grep) instead of asking for the action again. It needs no
+  approval and runs nothing.
 - To update the broker itself, use the `self-update` action with the release tag and the full
   SHA of the merge commit on the config repo's main branch. Only after the approver has merged the
   PR (and tagged the release, if code changed). Put the PR numbers and what changes in the reason.
