@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Awaitable, Callable, Protocol
 
-from . import executor
+from . import executor, selfupdate
 from .audit import AuditLog
 from .commands import CommandPlan, RequestError, plan_action, plan_raw
 from .config import PLACEHOLDER_RE, Config
@@ -209,6 +209,7 @@ class Broker:
         audit: AuditLog,
         clock: Callable[[], float] = time.time,
         runner: Runner = executor.run,
+        update_paths: selfupdate.Paths | None = None,
     ) -> None:
         self.cfg = cfg
         self.guard = guard
@@ -216,6 +217,7 @@ class Broker:
         self.audit = audit
         self.clock = clock
         self.runner = runner
+        self.update_paths = update_paths  # None: don't look for a self-update (tests, a broker without the updater)
         self.requests: dict[str, Request] = {}
         self.flows: dict[str, FlowRun] = {}
         pol = cfg.policy
@@ -261,16 +263,34 @@ class Broker:
         """The flow that is waiting, approved or running (one at a time)."""
         return next((f for f in self.flows.values() if f.status not in TERMINAL), None)
 
+    def updating(self) -> str:
+        """Why nothing may start now because the broker is about to restart for a self-update ("" if it may)."""
+        if self.update_paths is None:
+            return ""
+        view = selfupdate.in_progress(self.update_paths)
+        if not view:
+            return ""
+        return (f"the broker is updating itself (self-update {view.get('id', '?')}, {view.get('phase') or view.get('status')}),"
+                " which restarts it and would end this; approve it again once the update has finished")
+
     def _lock_conflict(self, plan: CommandPlan) -> str:
-        """Why this request can't run now because a flow holds its target ("" if it can)."""
+        """Why this request can't run now because a flow holds its target, or (for a self-update) because something
+        is running that the restart would end ("" if it can)."""
         if plan.kind != "action":
             return ""
         spec = self.cfg.actions[plan.action]
         flow = self.active_flow()
+        if spec.is_updater:
+            busy = next((r for r in self.requests.values()
+                         if r.status in (Status.APPROVED, Status.RUNNING) and not r.preapproved_by), None)
+            if busy:
+                return (f"request {busy.id} ({busy.plan.action or 'command'}) is {busy.status.value}; "
+                        "let it finish before updating the broker")
+            if flow is not None and flow.status is not Status.PENDING:
+                return f"flow {flow.id} ({flow.plan.flow}) is {flow.status.value}; finish or abort it before updating the broker"
+            return ""
         if flow is None or flow.status is Status.PENDING:
             return ""
-        if spec.is_updater:
-            return f"flow {flow.id} ({flow.plan.flow}) is {flow.status.value}; finish or abort it before updating the broker"
         target = PLACEHOLDER_RE.sub(lambda m: plan.params[m.group(1)], spec.target)
         if target and target in flow.plan.targets and spec.revert.resolve(plan.params).kind != "none":
             return f"{target} is locked by flow {flow.id} ({flow.plan.flow}) until it finishes"
@@ -376,7 +396,7 @@ class Broker:
 
     def approve(self, request_id: str, user_id: int, code: str) -> str:
         req = self._decidable(request_id, user_id)
-        conflict = self._lock_conflict(req.plan)  # a flow may have started since it was asked for
+        conflict = self.updating() or self._lock_conflict(req.plan)  # a flow may have started since it was asked for
         if conflict:
             raise DecisionError(f"can't run now: {conflict}")
         result = self.guard.verify(code)
@@ -566,6 +586,8 @@ class Broker:
 
     def approve_flow(self, flow_id: str, user_id: int, code: str) -> str:
         run = self._flow_decidable(flow_id, user_id)
+        if busy := self.updating():
+            raise DecisionError(f"can't run now: {busy}")
         result = self.guard.verify(code)
         if not result.ok:
             self.audit.write("totp_rejected", flow_id=run.id, user_id=user_id, reason=result.reason)

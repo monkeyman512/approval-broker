@@ -232,6 +232,40 @@ class SelfUpdateTests(unittest.TestCase):
                 self.assertIn(why, res["error"])
                 self.assertEqual(self.current(), before)
 
+    def test_update_is_refused_while_the_broker_has_a_flow_in_progress(self):
+        """The switch restarts the broker, which would end the flow; nothing changes and the old release keeps running."""
+        self.install("v0.2.0", self.c1)
+        before = self.current()
+        flows = self.paths.spool.parent / "flows"
+        flows.mkdir()
+        (flows / "a1b2c3d4e5f6.json").write_text(json.dumps({"id": "a1b2c3d4e5f6", "flow": "deploy-app",
+                                                             "gate": {"id": "go", "phase": "answer"}}))
+        c2 = self.site_commit("Second", actions=["selftest", "two"])
+        self.assertEqual(self.self_update("v0.2.1", c2), 65)
+        res = self.latest()
+        self.assertEqual(res["status"], "rejected")
+        self.assertIn("a1b2c3d4e5f6 (deploy-app, paused at gate go)", res["error"])
+        self.assertEqual(self.current(), before)
+        self.assertEqual(len(list(self.paths.releases.iterdir())), 1)  # the half-built release is gone
+        (flows / "a1b2c3d4e5f6.json").unlink()
+        self.assertEqual(self.self_update("v0.2.1", c2), 0)
+        self.assertEqual(self.current()["config_commit"], c2)
+
+    def test_in_progress_sees_a_queued_or_running_update_but_not_a_finished_or_dead_one(self):
+        self.assertIsNone(su.in_progress(self.paths))
+        self.install("v0.2.0", self.c1)
+        self.assertIsNone(su.in_progress(self.paths))  # finished
+        c2 = self.site_commit("Second", actions=["selftest", "two"])
+        self.assertEqual(su.cmd_request(self.paths, "v0.2.1", c2), 0)
+        self.assertEqual(su.in_progress(self.paths)["status"], "queued")
+        self.paths.spool.unlink()
+        res = self.paths.results / "u-20300101T120000-abc123.json"
+        res.write_text(json.dumps({"id": "u-20300101T120000-abc123", "status": "running", "phase": "building"}))
+        self.assertEqual(su.in_progress(self.paths)["phase"], "building")
+        old = os.stat(res).st_mtime - su.UPDATE_STALE_SECONDS - 60
+        os.utime(res, (old, old))
+        self.assertIsNone(su.in_progress(self.paths))  # its updater died long ago
+
     def test_request_file_is_validated_without_echoing_it(self):
         self.install("v0.2.0", self.c1)
         secret_file = self.tmp / "not-for-you"

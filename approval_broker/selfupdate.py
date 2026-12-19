@@ -388,6 +388,47 @@ def read_spool_view(paths: Paths) -> dict | None:
             "summary": f"[QUEUED] self-update {data['id']} to {data['ref']} + config {data['config_commit'][:12]}"}
 
 
+UPDATE_STALE_SECONDS = 3600  # a result not written for this long belongs to an updater that died
+
+
+def in_progress(paths: Paths) -> dict | None:
+    """The queued or running self-update, if any. The broker starts nothing new meanwhile: the switch restarts it,
+    and a restart ends whatever it is running (a flow paused at a gate is lost)."""
+    queued = read_spool_view(paths)
+    if queued:
+        return queued
+    try:
+        files = sorted(paths.results.glob("u-*.json"), key=lambda p: p.stat().st_mtime)
+        if not files:
+            return None
+        data = json.loads(files[-1].read_text())
+        age = time.time() - files[-1].stat().st_mtime
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("status") in TERMINAL or age > UPDATE_STALE_SECONDS:
+        return None
+    return data
+
+
+def broker_flows(paths: Paths, cfg: dict | None) -> list[str]:
+    """Flows the running broker has journaled (approved and not finished), from its state directory."""
+    state = Path(cfg["state_dir"]) if cfg and isinstance(cfg.get("state_dir"), str) else paths.spool.parent
+    out = []
+    try:
+        journals = sorted((state / "flows").glob("*.json"))
+    except OSError:
+        return out
+    for path in journals:
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        gate = data.get("gate") if isinstance(data, dict) else None
+        where = f"paused at gate {gate.get('id')}" if isinstance(gate, dict) else "running"
+        out.append(f"{path.stem} ({data.get('flow', '?') if isinstance(data, dict) else '?'}, {where})")
+    return out
+
+
 def cmd_request(paths: Paths, ref: str, config_commit: str) -> int:
     """Runs as the broker user, via the approved self-update action."""
     try:
@@ -1075,6 +1116,15 @@ def apply(env: Env, paths: Paths, src: Source, settings: Settings, result: Resul
             if src.config_repo and cur_manifest.get("config_commit"):
                 changes["config_commits"] = commit_log(env, src.config_repo, cur_manifest["config_commit"], src.config_commit)
         result.data["changes"] = changes
+        if self_update:
+            # The broker refuses to start anything while an update is queued or running; this catches a flow that
+            # started anyway (an older broker, a race). Restarting under it would lose it.
+            cfg = None
+            with contextlib.suppress(OSError, ValueError):
+                cfg = load_toml(current / "config/config.toml") if current else None
+            if flows := broker_flows(paths, cfg):
+                raise Rejected(f"the broker has a flow in progress: {', '.join(flows)}; restarting would end it. "
+                               "Ask for the update again once it has finished")
     except (StepError, Rejected):
         if new != resolve_link(paths.previous):
             shutil.rmtree(new, ignore_errors=True)
