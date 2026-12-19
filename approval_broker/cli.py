@@ -41,6 +41,7 @@ async def serve(cfg: Config) -> None:
     from .audit import AuditLog
     from .broker import TERMINAL, Broker, Status
     from .discord_bot import DiscordNotifier
+    from . import selfupdate
     from .totp import TotpGuard
 
     assert cfg.secrets is not None
@@ -53,7 +54,7 @@ async def serve(cfg: Config) -> None:
     )
     audit = AuditLog(cfg.audit_log)
     notifier = DiscordNotifier(cfg.secrets.discord_token, cfg.discord_channel_id)
-    broker = Broker(cfg, guard, notifier, audit)
+    broker = Broker(cfg, guard, notifier, audit, update_paths=selfupdate.DEFAULT_PATHS)
     await notifier.start(broker)
     for report in broker.recover_interrupted():
         log.warning("%s", report)

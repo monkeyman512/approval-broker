@@ -8,6 +8,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from approval_broker import selfupdate as su
 from approval_broker.audit import AuditLog
 from approval_broker.broker import Broker, DecisionError, RateLimited, Status
 from approval_broker.commands import RequestError
@@ -529,6 +530,35 @@ class FlowBrokerTests(unittest.IsolatedAsyncioTestCase):
             await self.flow("look", host="other")
         await self.broker.drain()
         self.assertEqual(run.status, Status.SUCCEEDED)
+
+    async def test_nothing_starts_while_the_broker_is_updating_itself(self):
+        """A self-update restarts the broker, and a restart ends what it runs: a flow paused at a gate was lost."""
+        paths = su.Paths.under(self.tmp / "root")
+        self.broker.update_paths = paths
+        paths.results.mkdir(parents=True)
+        res = paths.results / "u-20300101T120000-abc123.json"
+        res.write_text(json.dumps({"id": "u-20300101T120000-abc123", "status": "running", "phase": "building"}))
+        req = await self.broker.submit({"action": "svc", "params": {"op": "stop", "host": "gpu-02", "unit": "x"}, "reason": "r"}, "c")
+        run = await self.flow("slow", host="gpu-01")
+        with self.assertRaisesRegex(DecisionError, r"updating itself \(self-update u-20300101T120000-abc123, building\)"):
+            self.broker.approve(req.id, APPROVER, totp(KEY, self.now[0]))
+        with self.assertRaisesRegex(DecisionError, "updating itself"):
+            self.broker.approve_flow(run.id, APPROVER, totp(KEY, self.now[0]))
+        self.assertEqual((req.status, run.status), (Status.PENDING, Status.PENDING))  # still there to approve later
+        res.write_text(json.dumps({"id": "u-20300101T120000-abc123", "status": "succeeded", "phase": "done"}))
+        self.broker.approve_flow(run.id, APPROVER, totp(KEY, self.now[0]))
+        self.broker.approve(req.id, APPROVER, totp(KEY, self.now[0] + 30))
+        await self.broker.drain()
+        self.assertEqual((req.status, run.status), (Status.SUCCEEDED, Status.SUCCEEDED))
+
+    async def test_self_update_waits_for_a_running_request(self):
+        req = await self.broker.submit({"action": "hold", "params": {"host": "gpu-02", "seconds": "1"}, "reason": "r"}, "c")
+        self.broker.approve(req.id, APPROVER, totp(KEY, self.now[0]))
+        with self.assertRaisesRegex(RequestError, f"request {req.id} \\(hold\\) is (approved|running); let it finish"):
+            await self.broker.submit({"action": "self-update", "params": {"tag": "v1"}, "reason": "r"}, "c")
+        await self.broker.drain()
+        upd = await self.broker.submit({"action": "self-update", "params": {"tag": "v1"}, "reason": "r"}, "c")
+        self.assertEqual(upd.status, Status.PENDING)
 
     async def test_a_request_asked_for_before_the_flow_cant_be_approved_into_its_lock(self):
         req = await self.broker.submit({"action": "svc", "params": {"op": "stop", "host": "gpu-01", "unit": "x"}, "reason": "r"}, "c")
