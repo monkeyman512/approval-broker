@@ -171,3 +171,23 @@ description = "full SHA of the config commit (a merge commit on main)"
 # [[flows.restart-and-check.steps]]
 # id = "confirm"
 # gate = {prompt = "Is the site working?", choices = ["ok", "restart-again"], on_timeout = "ok"}
+
+# Look first, then one code (README: "Accept steps"). Actions that run before the accept step need
+# before_accept = true and revert = "none" (service-status above, for example).
+# [entities.approver]
+# kind = "human"
+# [flows.careful-restart]
+# description = "Show nginx's state, then restart it once it's accepted"
+# code_at = "accept"
+# [[flows.careful-restart.steps]]
+# id = "look"
+# action = "service-status"
+# params = {service = "nginx.service"}
+# [[flows.careful-restart.steps]]
+# id = "go"
+# accept = {requester = "required(10m)", approver = "required(60m)"}
+# show = "look"
+# [[flows.careful-restart.steps]]
+# id = "restart"
+# action = "restart-service"
+# params = {service = "nginx.service"}

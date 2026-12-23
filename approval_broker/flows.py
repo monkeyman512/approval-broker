@@ -32,10 +32,14 @@ class StepPlan:
     when_gate: str = ""
     when_choice: tuple[str, ...] = ()
     on_failure: tuple["StepPlan", ...] = ()  # this step's own failure handlers
+    before_accept: bool = False  # its action may run before the flow's accept step is settled
 
     def summary(self) -> str:
         if self.gate is not None:
             g = self.gate
+            if g.accept:
+                return ("accept: " + ", then ".join(e.describe() + (" with the code" if g.takes_code and e.kind == "human" else "")
+                                                    for e in g.accept))
             return (f"pause: {g.prompt or 'answer'} ({' | '.join(g.choices)}; "
                     f"{g.on_timeout} after {g.timeout_seconds // 60} min without an answer)")
         return f"{self.action} " + " ".join(f"{k}={v}" for k, v in self.params.items())
@@ -49,6 +53,8 @@ class StepPlan:
             d["gate"] = [g.prompt, g.choices, g.timeout_seconds, g.on_timeout, sorted(g.review.items()), g.review_seconds]
             if g.show:
                 d["gate"].append(g.show)
+            if g.accept:
+                d["accept"] = [[e.entity, e.kind, e.required, e.seconds] for e in g.accept] + [g.takes_code]
         if self.on_failure:
             d["on_failure"] = [h.digest() for h in self.on_failure]
         return d
@@ -64,6 +70,12 @@ class FlowPlan:
     revert_on_failure: bool
     timeout_seconds: int
     irreversible_ok: str
+    code_at: str = "start"  # "accept": no code to start; the accept step takes it
+
+    @property
+    def accept_step(self) -> StepPlan | None:
+        """The step where the listed entities must agree. Until then the flow changes nothing."""
+        return next((s for s in self.steps if s.gate is not None and s.gate.accept), None)
 
     @property
     def targets(self) -> tuple[str, ...]:
@@ -74,11 +86,14 @@ class FlowPlan:
 
     @property
     def fingerprint(self) -> str:
-        blob = json.dumps({
+        what = {
             "flow": self.flow, "params": self.params, "steps": [s.digest() for s in self.steps],
             "on_failure": [s.digest() for s in self.on_failure], "revert": self.revert_on_failure,
             "timeout": self.timeout_seconds,
-        }, sort_keys=True).encode()
+        }
+        if self.code_at != "start":
+            what["code_at"] = self.code_at
+        blob = json.dumps(what, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:16]
 
     def view(self) -> dict:
@@ -95,12 +110,14 @@ class FlowPlan:
                 g = s.gate
                 out["gate"] = {"prompt": g.prompt, "choices": list(g.choices), "timeout_seconds": g.timeout_seconds,
                                "on_timeout": g.on_timeout, "review": g.review, "review_seconds": g.review_seconds,
-                               "show": g.show or None}
+                               "show": g.show or None,
+                               "accept": [{"entity": e.entity, "kind": e.kind, "required": e.required, "seconds": e.seconds}
+                                          for e in g.accept] or None, "takes_code": g.takes_code}
             return out
         return {"flow": self.flow, "params": self.params, "steps": [step(s) for s in self.steps],
                 "on_failure": "revert" if self.revert_on_failure else [step(s) for s in self.on_failure],
                 "timeout_seconds": self.timeout_seconds, "targets": list(self.targets),
-                "irreversible_ok": self.irreversible_ok or None, "fingerprint": self.fingerprint}
+                "irreversible_ok": self.irreversible_ok or None, "fingerprint": self.fingerprint, "code_at": self.code_at}
 
 
 def _render(template: str, values: dict[str, str]) -> str:
@@ -126,7 +143,7 @@ def _plan_step(cfg: Config, s: FlowStepSpec, values: dict[str, str]) -> StepPlan
             raise RequestError(f"step {s.id}: its revert: {e}") from None
     return StepPlan(s.id, s.action, params, plan, s.ok_exit, s.when_step, s.when_exit, revert, revert_plan,
                     _render(spec.target, params), spec.unchanged_exit, None, s.when_gate, s.when_choice,
-                    tuple(_plan_step(cfg, h, values) for h in s.on_failure))
+                    tuple(_plan_step(cfg, h, values) for h in s.on_failure), spec.before_accept)
 
 
 def plan_flow(cfg: Config, name: str, params: dict) -> FlowPlan:
@@ -155,4 +172,4 @@ def plan_flow(cfg: Config, name: str, params: dict) -> FlowPlan:
         if problems:
             raise RequestError(f"flow {name}: {problems[0]}")
     return FlowPlan(name, flow.description, values, steps, failure, flow.revert_on_failure, flow.timeout_seconds,
-                    flow.irreversible_ok)
+                    flow.irreversible_ok, flow.code_at)

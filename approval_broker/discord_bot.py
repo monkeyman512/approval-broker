@@ -6,6 +6,9 @@ refusing is always safe. Replies to the approver are ephemeral.
 A flow is one message: every step and the failure path, approved with one code,
 then edited as the steps run. Abort needs no code, but asks for confirmation in a
 reply only the approver sees (Discord buttons can't be press-and-hold).
+
+A flow with an accept step asks in a NEW message when it's the approver's turn (an edit
+sends no notification); the flow goes on in that message.
 """
 
 from __future__ import annotations
@@ -122,11 +125,11 @@ def fmt_duration(seconds: float) -> str:
     return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
 
 
-def _groups(plan) -> list[tuple[str, list[StepPlan]]]:
+def _groups(steps) -> list[tuple[str, list[StepPlan]]]:
     """Consecutive steps on the same target form a group (a machine). A step without a target (a gate, a
     general check) belongs to the group before it."""
     groups: list[tuple[str, list[StepPlan]]] = []
-    for s in plan.steps:
+    for s in steps:
         if groups and (s.target == groups[-1][0] or not s.target):
             groups[-1][1].append(s)
         else:
@@ -216,9 +219,9 @@ def _group_status(run: FlowRun, steps: list[StepPlan], target: str = "") -> tupl
     return "✓", text, False
 
 
-def _grouped_lines(run: FlowRun, groups: list[tuple[str, list[StepPlan]]]) -> list[str]:
+def _grouped_lines(run: FlowRun, groups: list[tuple[str, list[StepPlan]]], asking: bool = False) -> list[str]:
     lines: list[str] = []
-    if run.status is Status.PENDING:
+    if run.status is Status.PENDING or asking:
         shapes = {tuple(_short(s, t) for s in ss) + tuple(f"{_short(h, t)}" for s in ss for h in s.on_failure)
                   for t, ss in groups}
         if len(shapes) == 1:
@@ -244,16 +247,45 @@ def _grouped_lines(run: FlowRun, groups: list[tuple[str, list[StepPlan]]]) -> li
     return lines
 
 
+def _accept_fields(embed: discord.Embed, run: FlowRun) -> None:
+    """The open accept step, before the other fields: what the broker shows, what the requester says, who still
+    decides. (On the approver's turn the output is at the very top, in the description.)"""
+    g = run.gate
+    if g.get("show") and g["phase"] != "review":
+        embed.add_field(name=f"Output of step {g['show']['step']} (from the broker, not the agent)", inline=False,
+                        value=code_block(g["show"]["text"], 1000))
+    a = g.get("answer")
+    if a:
+        embed.add_field(name=f"The requester chose `{a['choice']}` (written by the agent, not verified)", inline=False,
+                        value=code_block(a["reason"], 700))
+    lines = []
+    for e in g["accept"]:
+        what = "required" if e["required"] else "optional"
+        if e["answer"]:
+            lines.append(f"{'✓' if e['answer'] == 'accept' else '✗'} `{e['entity']}` ({what}): {e['answer']}, {e['by']}")
+        elif (e["kind"] == "human") != (g["phase"] == "review"):
+            lines.append(f"○ `{e['entity']}` ({what}): asked later")
+        else:
+            end = int(g["review_deadline"] if e["kind"] == "human" else g["deadline"])
+            silence = "it stops" if e["required"] else "it goes ahead"
+            lines.append(f"⏸ `{e['entity']}` ({what}): waiting. Without an answer <t:{end}:R>, {silence}.")
+    embed.add_field(name=g["prompt"][:250] or "Who must accept", value="\n".join(lines), inline=False)
+
+
 def render_flow_embed(run: FlowRun) -> discord.Embed:
     plan = run.plan
-    groups = _groups(plan)
+    asking = run.asking and run.gate["phase"] == "review"  # the approver decides now, as on a request
+    steps = plan.steps
+    if asking:  # what accepting covers: everything after the accept step (the rest has run and changed nothing)
+        steps = steps[steps.index(plan.accept_step) + 1:]
+    groups = _groups(steps)
     grouped = len([t for t, _ in groups if t]) >= 2
     numbers = {s.id: i for i, s in enumerate(plan.steps, 1)}
     if grouped:
-        lines = _grouped_lines(run, groups)
+        lines = _grouped_lines(run, groups, asking)
     else:
         lines = [_step_line(numbers[s.id], s, numbers, run.steps[s.id]["status"] if run.status is not Status.PENDING else "",
-                            run.steps[s.id]) for s in plan.steps]
+                            run.steps[s.id]) for s in steps]
     if plan.revert_on_failure:
         reverts = [f"{s.id}: {s.revert_plan.display if s.revert_plan else s.revert.kind}" for s in plan.steps
                    if s.revert.kind not in ("none", "transient")]
@@ -268,16 +300,22 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
             continue  # shown under its machine
         lines.append(f"{STEP_MARK.get(f['status'], ' ')}    {f['summary']}" + (f" - {f['note']}" if f.get("note") else ""))
     lines.append("↺ revertible  • read-only or transient  ⚠ irreversible  ⏸ pause for an answer")
-    title = {Status.PENDING: "Flow request"}.get(run.status, "Flow")
+    body = code_block("\n".join(lines), 3900)
+    if asking and run.gate.get("show"):  # what was found comes first; what accepting runs, below it
+        body = (f"**Output of step {run.gate['show']['step']}** (from the broker, not the agent)\n"
+                f"{code_block(run.gate['show']['text'], 1200)}\n**Accepting runs this**\n{code_block(chr(10).join(lines), 2500)}")
+    title = "Accept flow" if asking else {Status.PENDING: "Flow request"}.get(run.status, "Flow")
     if run.preapproved_by:
         title = "Pre-approved flow"
     embed = discord.Embed(
         title=f"{title} {run.id}: {plan.flow}",
-        description=code_block("\n".join(lines), 3900),
-        color=COLORS[run.status],
+        description=body,
+        color=COLORS[Status.PENDING if asking else run.status],
         timestamp=dt.datetime.fromtimestamp(run.created_at, dt.timezone.utc),
     )
-    embed.add_field(name="Status", value=run.status.value.upper() + (" (abort requested)" if run.abort_requested_by and run.status not in (Status.ABORTED,) else ""), inline=True)
+    if run.asking:
+        _accept_fields(embed, run)
+    embed.add_field(name="Status", value=("WAITING FOR YOU" if asking else run.status.value.upper()) + (" (abort requested)" if run.abort_requested_by and run.status not in (Status.ABORTED,) else ""), inline=True)
     if plan.params:
         embed.add_field(name="Params", value=code_block(" ".join(f"{k}={v}" for k, v in plan.params.items()), 500), inline=True)
     embed.add_field(name="Locks", value=", ".join(f"`{t}`" for t in plan.targets) or "none", inline=True)
@@ -291,7 +329,7 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
         embed.add_field(name="Expires", value=f"<t:{int(run.expires_at)}:R>", inline=True)
     embed.add_field(name="From", value=f"`{run.caller or run.client}`", inline=True)
     g = run.gate
-    if g is not None:
+    if g is not None and not run.asking:
         if g.get("show"):
             embed.add_field(name=f"Output of step {g['show']['step']} (from the broker, not the agent)", inline=False,
                             value=code_block(g["show"]["text"], 1000))
@@ -318,6 +356,11 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
         embed.set_footer(text="One code approves every step above, including the failure path. Deny needs no code.")
     elif run.status in TERMINAL:
         embed.set_footer(text=f"Finished: {run.status.value}. Nothing more will run for this flow.")
+    elif asking:
+        embed.set_footer(text="Nothing has been changed yet. Accepting covers every step above, including the failure path. "
+                              "Deny needs no code.")
+    elif not run.may_change:
+        embed.set_footer(text="Only read-only steps run until this flow is accepted. You'll get a new message if it needs you.")
     else:
         embed.set_footer(text="Abort lets the running step finish, then runs the failure path. It asks to confirm.")
     return fit_embed(embed)
@@ -326,16 +369,22 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
 class TotpModal(discord.ui.Modal):
     code = discord.ui.TextInput(label="TOTP code", min_length=6, max_length=6, placeholder="123456")
 
-    def __init__(self, broker: Broker, request_id: str, flow: bool = False) -> None:
-        super().__init__(title=f"Approve {'flow' if flow else 'request'} {request_id}"[:45], timeout=300)
+    def __init__(self, broker: Broker, request_id: str, flow: bool = False, accept: str = "") -> None:
+        """accept: the flow's accept step this code is for ("" = approving the start)."""
+        super().__init__(title=f"{'Accept' if accept else 'Approve'} {'flow' if flow else 'request'} {request_id}"[:45], timeout=300)
         self.broker = broker
         self.request_id = request_id
         self.flow = flow
+        self.accept = accept
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
-            approve = self.broker.approve_flow if self.flow else self.broker.approve
-            msg = approve(self.request_id, interaction.user.id, str(self.code.value))
+            code = str(self.code.value)
+            if self.accept:
+                msg = self.broker.accept_flow(self.request_id, self.accept, interaction.user.id, code)
+            else:
+                approve = self.broker.approve_flow if self.flow else self.broker.approve
+                msg = approve(self.request_id, interaction.user.id, code)
         except DecisionError as e:
             msg = str(e)
         await interaction.response.send_message(msg, ephemeral=True)
@@ -417,7 +466,17 @@ class FlowRunningView(_ApproverView):
         super().__init__(broker, flow_id)
         run = broker.flows.get(flow_id)
         g = run.gate if run is not None else None
-        if g is not None and g["phase"] == "waiting":
+        if g is not None and g.get("accept"):
+            if g["phase"] == "review":
+                accept = discord.ui.Button(label="Accept with code" if g["takes_code"] else "Accept",
+                                           style=discord.ButtonStyle.success, custom_id=f"ab:accept:{flow_id}")
+                deny = discord.ui.Button(label="Deny", style=discord.ButtonStyle.danger, custom_id=f"ab:accept-deny:{flow_id}")
+                accept.callback = self._accept(g["id"], g["takes_code"])
+                deny.callback = self._deny_accept(g["id"])
+                self.add_item(accept)
+                self.add_item(deny)
+                return  # nothing has been changed: Deny is the way to stop it
+        elif g is not None and g["phase"] == "waiting":
             for choice in g["choices"]:
                 b = discord.ui.Button(label=f"Choose {choice}"[:80], style=discord.ButtonStyle.primary,
                                       custom_id=f"ab:gate:{flow_id}:{g['id']}:{choice}"[:100])
@@ -433,6 +492,30 @@ class FlowRunningView(_ApproverView):
         abort = discord.ui.Button(label="Abort…", style=discord.ButtonStyle.danger, custom_id=f"ab:flow-abort:{flow_id}")
         abort.callback = self._abort
         self.add_item(abort)
+
+    def _accept(self, gate_id: str, takes_code: bool):
+        async def callback(interaction: discord.Interaction) -> None:
+            if takes_code:
+                if self.broker.guard.locked():
+                    await interaction.response.send_message("Approvals are locked out after repeated bad codes.", ephemeral=True)
+                    return
+                await interaction.response.send_modal(TotpModal(self.broker, self.item_id, flow=True, accept=gate_id))
+                return
+            try:
+                msg = self.broker.accept_flow(self.item_id, gate_id, interaction.user.id)
+            except DecisionError as e:
+                msg = str(e)
+            await interaction.response.send_message(msg, ephemeral=True)
+        return callback
+
+    def _deny_accept(self, gate_id: str):
+        async def callback(interaction: discord.Interaction) -> None:
+            try:
+                msg = self.broker.deny_accept(self.item_id, gate_id, interaction.user.id)
+            except DecisionError as e:
+                msg = str(e)
+            await interaction.response.send_message(msg, ephemeral=True)
+        return callback
 
     def _chooser(self, gate_id: str, choice: str):
         async def callback(interaction: discord.Interaction) -> None:
@@ -462,7 +545,9 @@ class FlowRunningView(_ApproverView):
     async def _abort(self, interaction: discord.Interaction) -> None:
         run = self.broker.flows.get(self.item_id)
         then = "the failure path"
-        if run is not None and run.plan.revert_on_failure:
+        if run is not None and not run.may_change:
+            then = "nothing (it has changed nothing)"
+        elif run is not None and run.plan.revert_on_failure:
             then = "undo the completed steps, newest first"
         elif run is not None and run.plan.on_failure:
             then = "; ".join(s.summary() for s in run.plan.on_failure)
@@ -509,6 +594,23 @@ class DiscordNotifier:
         self.broker: Broker | None = None
         self.channel: discord.abc.Messageable | None = None
         self._task: asyncio.Task | None = None
+        self._up = False  # the gateway: without it a button press can't reach the broker
+
+        @self.client.event
+        async def on_ready() -> None:
+            self._up = True
+
+        @self.client.event
+        async def on_resumed() -> None:
+            self._up = True
+
+        @self.client.event
+        async def on_disconnect() -> None:
+            self._up = False
+
+    def reachable(self) -> bool:
+        """The approver could press a button now. An accept step counts silence as "yes" only while this is true."""
+        return self._up and not self.client.is_closed()
 
     async def start(self, broker: Broker) -> None:
         self.broker = broker
@@ -550,6 +652,25 @@ class DiscordNotifier:
     async def post_flow(self, run: FlowRun) -> None:
         assert self.channel is not None
         run.notify_ref = await self.channel.send(embed=render_flow_embed(run), view=self._flow_view(run))
+
+    async def post_flow_quiet(self, run: FlowRun) -> None:
+        """A flow that starts without a code: on record at once, without a notification."""
+        assert self.channel is not None
+        run.notify_ref = await self.channel.send(embed=render_flow_embed(run), view=self._flow_view(run), silent=True)
+
+    async def ask_flow(self, run: FlowRun) -> None:
+        """The approver's turn at an accept step: a new message, because an edit notifies nobody. The flow goes on in
+        it. Raises when it can't be delivered; the broker tries again."""
+        assert self.channel is not None
+        if not self.reachable():
+            raise RuntimeError("not connected to Discord")
+        old, run.notify_ref = run.notify_ref, await self.channel.send(embed=render_flow_embed(run), view=self._flow_view(run))
+        if old is not None:
+            try:
+                await old.edit(embed=discord.Embed(title=f"Flow {run.id}: {run.plan.flow}", color=COLORS[Status.RUNNING],
+                                                   description="It goes on in a newer message below."), view=None)
+            except discord.DiscordException:
+                log.exception("could not close the first message of flow %s", run.id)
 
     async def update_flow(self, run: FlowRun) -> None:
         msg = run.notify_ref

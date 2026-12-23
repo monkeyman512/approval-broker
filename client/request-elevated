@@ -170,6 +170,10 @@ def cmd_list(args) -> int:
                 cond = (f"   (only if {w['step']} exits {'/'.join(map(str, w['exit']))})" if w.get("step") else
                         f"   (only if {w['gate']} is {'/'.join(w['choice'])})" if w.get("gate") else "")
                 g = st.get("gate")
+                if g and g.get("accept"):
+                    print(f"    {i}. ACCEPT {st['id']}: {', then '.join(g['accept'])}"
+                          f"{' (the human enters the code here; none to start)' if g.get('takes_code') else ''}{cond}")
+                    continue
                 if g:
                     print(f"    {i}. PAUSE {st['id']}: {g['prompt']}  [{' | '.join(g['choices'])}; "
                           f"{g['on_timeout']} after {g['timeout_seconds'] // 60} min]{cond}")
@@ -306,8 +310,12 @@ def _flow_progress(view: dict, shown: dict) -> None:
         shown["gate:" + g["id"]] = g["phase"]
         if g["phase"] == "review":
             a = g.get("answer") or {}
-            say(f"flow {view['id']}: your answer {a.get('choice')} at {g['id']} waits for the approver's review "
-                f"({g.get('review_mode')})")
+            if g.get("accept"):
+                say(f"flow {view['id']}: waiting at {g['id']} for {g.get('review_mode')}. To withdraw it: "
+                    f"request-elevated flow answer {view['id']} --gate {g['id']} --choice deny --reason \"why\"")
+            else:
+                say(f"flow {view['id']}: your answer {a.get('choice')} at {g['id']} waits for the approver's review "
+                    f"({g.get('review_mode')})")
     for f in view.get("failure_status", []):
         key = "failure:" + f["id"]
         if shown.get(key) != f["status"] and f["status"] != "running":
@@ -340,7 +348,9 @@ def _flow_finish(view: dict) -> int:
     g = view.get("gate")
     if view["status"] not in TERMINAL and g and g["phase"] == "waiting":
         left = max(0, int(g["deadline"] - time.time()))
-        print(f"PAUSED at {g['id']}: {g['prompt']}")
+        print(f"PAUSED at {g['id']}: {g['prompt'] or 'do you accept it? Read the output below first'}")
+        if g.get("accept") and g.get("show"):
+            print(f"--- output of step {g['show']['step']}\n{g['show']['text']}\n---")
         print(f"choices: {', '.join(g['choices'])}   (without an answer in {left // 60}m{left % 60:02d}s: {g['on_timeout']})")
         print(f"answer with: request-elevated flow answer {view['id']} --gate {g['id']} --choice CHOICE "
               "--reason \"what you found\"")
@@ -389,6 +399,7 @@ def cmd_flow_run(args) -> int:
         print(view["id"])
         return 0
     say(f"pre-approved by rule {view['preapproved']}; running without a decision" if view.get("preapproved")
+        else "started without a code: only read-only steps run until it's accepted" if view.get("code_at") == "accept"
         else "waiting for approval in Discord (one code covers every step)...")
     return _flow_finish(_flow_wait(args, view, args.max_wait))
 
@@ -411,7 +422,9 @@ def cmd_flow_answer(args) -> int:
     body = {"gate": args.gate, "choice": args.choice, "reason": args.reason}
     view = call(args.url, args.token, "POST", f"/v1/flows/{args.id}/answer", body)
     g = view.get("gate")
-    if g and g["phase"] == "review":
+    if g and g.get("accept"):
+        say(f"answer {args.choice} recorded. Follow with: request-elevated flow status {view['id']} --wait")
+    elif g and g["phase"] == "review":
         say(f"answer {args.choice} recorded; it waits for the approver's review ({g.get('review_mode')}). "
             f"Follow with: request-elevated flow status {view['id']} --wait")
     else:

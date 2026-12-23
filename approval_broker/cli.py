@@ -188,6 +188,11 @@ def cmd_check_config(args) -> int:
         for s in f.steps:
             cond = (f"  (if {s.when_step} exits {'/'.join(map(str, s.when_exit))})" if s.when_step else
                     f"  (if {s.when_gate} is {'/'.join(s.when_choice)})" if s.when_gate else "")
+            if s.gate is not None and s.gate.accept:
+                print(f"      {s.id}: ACCEPT [{', then '.join(e.describe() for e in s.gate.accept)}"
+                      f"{'; the human gives the code here' if s.gate.takes_code else ''}]{cond}"
+                      + (f"; shows {s.gate.show}'s output" if s.gate.show else ""))
+                continue
             if s.gate is not None:
                 review = ", ".join(f"{c}: {m}" for c, m in s.gate.review.items())
                 print(f"      {s.id}: PAUSE [{' | '.join(s.gate.choices)}; {s.gate.on_timeout} after "
