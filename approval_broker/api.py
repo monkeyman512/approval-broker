@@ -129,12 +129,14 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
                                     {"gate": s.when_gate, "choice": list(s.when_choice)} if s.when_gate else None),
                            "on_failure": [{"id": h.id, "action": h.action, "params": h.params} for h in s.on_failure],
                            "gate": ({"prompt": s.gate.prompt, "choices": list(s.gate.choices), "on_timeout": s.gate.on_timeout,
-                                     "timeout_seconds": s.gate.timeout_seconds, "review": s.gate.review}
+                                     "timeout_seconds": s.gate.timeout_seconds, "review": s.gate.review,
+                                     "accept": [e.describe() for e in s.gate.accept] or None, "takes_code": s.gate.takes_code}
                                     if s.gate is not None else None)}
                           for s in f.steps],
                 "on_failure": "revert" if f.revert_on_failure else [{"id": s.id, "action": s.action, "params": s.params}
                                                                     for s in f.on_failure],
                 "timeout_seconds": f.timeout_seconds,
+                "code_at": f.code_at,
             }
             for f in cfg.flows.values() if visible(caller, f.callers)
         ]
@@ -250,7 +252,8 @@ def create_app(broker: Broker, api_token: str = "", update_paths: selfupdate.Pat
         return web.json_response(view)
 
     async def flow_answer(request: web.Request) -> web.Response:
-        """Claude's answer at a pause point: {"gate": "...", "choice": "...", "reason": "..."}."""
+        """The requester's answer at a pause point: {"gate": "...", "choice": "...", "reason": "..."}. At an accept
+        step the choices are accept and deny; deny also withdraws the flow while the human decides."""
         try:
             body = await request.json()
         except (json.JSONDecodeError, UnicodeDecodeError):

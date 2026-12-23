@@ -96,6 +96,7 @@ class ActionSpec:
     unchanged_exit: int | None = None  # this exit code means "succeeded, changed nothing" (its revert is skipped)
     ok_exit: tuple[int, ...] = (0,)  # exit codes that count as success (e.g. 10 = "a reboot is required")
     flow_only: bool = False  # only usable as a step of a flow, never requested on its own
+    before_accept: bool = False  # read-only, and may run in a flow before anyone has accepted (or entered a code)
     callers: tuple[str, ...] | None = None  # who may request it; None = no caller model (any client)
     lease_callers: tuple[str, ...] = ()  # who may use it under a lease (not built yet; a subset of callers)
     output_limit_bytes: int | None = None  # per stream, returned to the requester; None = [policy] output_limit_bytes
@@ -116,6 +117,24 @@ class Caller:
 
 
 REVIEW_MODES = ("none", "block-allow", "block-deny")
+REQUESTER = "requester"  # the built-in entity: whichever caller asked for the flow
+ENTITY_KINDS = ("human",)  # [entities.<name>] kind; "human" is the approver (the Discord IDs and the TOTP secret)
+CODE_AT = ("start", "accept")  # where a flow takes the approver's code
+ACCEPT_CHOICES = ("accept", "deny")
+ACCEPT_RE = re.compile(r"no|(optional|required)\(([1-9][0-9]{0,3})m\)")
+
+
+@dataclass(frozen=True)
+class AcceptEntry:
+    """One entity asked at an accept step. Without an answer in time, required means deny and optional accept."""
+
+    entity: str
+    kind: str  # REQUESTER or one of ENTITY_KINDS
+    required: bool
+    seconds: int
+
+    def describe(self) -> str:
+        return f"{self.entity} {'required' if self.required else 'optional'}({self.seconds // 60}m)"
 
 
 @dataclass(frozen=True)
@@ -133,6 +152,8 @@ class GateSpec:
     review: dict[str, str]  # every choice -> its review mode
     review_seconds: int
     show: str = ""  # an earlier action step whose output the gate's message shows (from the broker, not the agent)
+    accept: tuple[AcceptEntry, ...] = ()  # an accept step: who must agree before the flow changes anything, in order
+    takes_code: bool = False  # accept steps: the human's accept needs the code (none was given at the start)
 
 
 @dataclass(frozen=True)
@@ -162,6 +183,7 @@ class FlowSpec:
     timeout_seconds: int = 3600
     irreversible_ok: str = ""  # why irreversible steps without a restore point are acceptable
     callers: tuple[str, ...] | None = None
+    code_at: str = "start"  # "accept": it starts without a code; the code is given at its accept step
 
 
 ANNOUNCE = ("silent", "none")
@@ -238,6 +260,7 @@ class Config:
     preapproved: tuple[PreapprovalRule, ...] = ()
     callers: dict[str, Caller] = field(default_factory=dict)  # empty: no caller model (one client, api_token)
     flows: dict[str, FlowSpec] = field(default_factory=dict)
+    entities: dict[str, str] = field(default_factory=dict)  # who accept steps can ask besides the requester: name -> kind
     secrets: Secrets | None = field(default=None, compare=False)
 
     def may_use(self, caller: str, allowed: tuple[str, ...] | None) -> bool:
@@ -261,7 +284,7 @@ def _str(table: dict, key: str, default: str | None = None) -> str:
 
 ACTION_KEYS = {"description", "argv", "params", "run_as", "cwd", "timeout_seconds", "preapprovable", "revert",
                "target", "restore_point", "unchanged_exit", "ok_exit", "flow_only", "callers", "lease_callers",
-               "output_limit_bytes"}
+               "output_limit_bytes", "before_accept"}
 MAX_SPOOL_BYTES = 64 << 20   # per stream on the broker's disk
 MAX_ACTION_OUTPUT = 4 << 20   # an action may return more than [policy] allows (an export), but not without bound
 
@@ -365,12 +388,16 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
     if not _placeholders(target) <= set(params):
         raise ConfigError(f"action {name}: target may only use its parameters ({sorted(params)})")
     flags = {}
-    for key in ("restore_point", "flow_only"):
+    for key in ("restore_point", "flow_only", "before_accept"):
         flags[key] = table.get(key, False)
         if not isinstance(flags[key], bool):
             raise ConfigError(f"action {name}: {key} must be true or false")
     if flags["restore_point"] and not target:
         raise ConfigError(f"action {name}: restore_point needs a target (what it makes a restore point for)")
+    if flags["before_accept"] and not (revert.simple is not None and revert.simple.kind == "none"):
+        raise ConfigError(f"action {name}: only read-only actions (revert = \"none\") can be before_accept")
+    if flags["before_accept"] and os.path.basename(argv[0]) == UPDATER:
+        raise ConfigError(f"action {name}: the updater can't be before_accept")
     if flags["flow_only"] and preapprovable:
         raise ConfigError(f"action {name}: a flow_only action can't be preapprovable")
     ok_exit = table.get("ok_exit", [0])
@@ -398,6 +425,7 @@ def _parse_action(name: str, table: dict, default_run_as: str) -> ActionSpec:
         unchanged_exit=unchanged,
         ok_exit=tuple(ok_exit),
         flow_only=flags["flow_only"],
+        before_accept=flags["before_accept"],
         callers=_names(f"action {name}: callers", table["callers"]) if "callers" in table else None,
         lease_callers=_names(f"action {name}: lease_callers", table["lease_callers"]) if "lease_callers" in table else (),
         output_limit_bytes=limit,
@@ -521,14 +549,93 @@ def _parse_gate(where: str, g, policy: "Policy", earlier: list[FlowStepSpec] | N
     )
 
 
+def _parse_entities(data) -> dict[str, str]:
+    """[entities.<name>] tables: who an accept step can ask besides the requester. Name -> kind."""
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError("entities must be tables ([entities.<name>])")
+    out: dict[str, str] = {}
+    for name, t in data.items():
+        if not NAME_RE.match(name) or name == REQUESTER:
+            raise ConfigError(f"entity {name!r}: the name must match {NAME_RE.pattern} and not be {REQUESTER!r}")
+        if not isinstance(t, dict) or set(t) != {"kind"} or t["kind"] not in ENTITY_KINDS:
+            raise ConfigError(f"entity {name}: give exactly kind = one of {ENTITY_KINDS}")
+        out[name] = t["kind"]
+    if len(out) > 1:
+        raise ConfigError("only one human entity is supported: the broker has one TOTP secret, so it couldn't tell "
+                          "whose code it was given")
+    return out
+
+
+def _parse_accept(where: str, t: dict, entities: dict[str, str], earlier: list[FlowStepSpec], takes_code: bool) -> GateSpec:
+    """accept = {requester = "required(30m)", <human> = "required(180m)"}: a gate whose choices are accept and deny."""
+    raw = t["accept"]
+    if not isinstance(raw, dict) or not raw:
+        raise ConfigError(f"{where}: accept must map entities to \"no\", \"optional(5m)\" or \"required(10m)\"")
+    unknown = set(raw) - {REQUESTER} - set(entities)
+    if unknown:
+        raise ConfigError(f"{where}: accept names unknown entities {sorted(unknown)} (define them in [entities.<name>])")
+    entries = []
+    for name, setting in raw.items():
+        m = ACCEPT_RE.fullmatch(setting) if isinstance(setting, str) else None
+        if m is None:
+            raise ConfigError(f"{where}: {name} = {setting!r}: use \"no\", \"optional(5m)\" or \"required(10m)\" (minutes)")
+        if setting != "no":
+            entries.append(AcceptEntry(name, REQUESTER if name == REQUESTER else entities[name], m[1] == "required", int(m[2]) * 60))
+    if not entries:
+        raise ConfigError(f"{where}: accept asks nobody")
+    entries.sort(key=lambda e: e.kind != REQUESTER)  # the requester first: the others see what it found
+    show = t.get("show", "")
+    if not isinstance(show, str) or (show and not any(s.id == show and s.gate is None for s in earlier)):
+        raise ConfigError(f"{where}: show must name an earlier step that runs an action")
+    return GateSpec(prompt=_str(t, "prompt", ""), choices=ACCEPT_CHOICES, timeout_seconds=sum(e.seconds for e in entries),
+                    on_timeout="deny", review={c: "none" for c in ACCEPT_CHOICES}, review_seconds=0, show=show,
+                    accept=tuple(entries), takes_code=takes_code)
+
+
+def _check_accept(where: str, steps: list[FlowStepSpec], actions: dict[str, ActionSpec], code_at: str, irreversible_ok: str) -> None:
+    """What makes an accept step safe. Every rule fails closed: a config that breaks one doesn't load."""
+    at = [i for i, s in enumerate(steps) if s.gate is not None and s.gate.accept]
+    if not at:
+        if code_at == "accept":
+            raise ConfigError(f"{where}: code_at = \"accept\" needs an accept step")
+        return
+    if len(at) > 1:
+        raise ConfigError(f"{where}: only one accept step per flow")
+    step = steps[at[0]]
+    for s in steps[:at[0]]:
+        if s.gate is not None:
+            raise ConfigError(f"{where}: gate {s.id} comes before the accept step {step.id}; nothing but read-only steps may")
+        if not actions[s.action].before_accept:
+            raise ConfigError(f"{where}: step {s.id} runs before anyone accepts, but {s.action} isn't marked before_accept = true")
+        if s.on_failure:
+            raise ConfigError(f"{where}: step {s.id} runs before anyone accepts, so it can't have failure steps")
+    human = next((e for e in step.gate.accept if e.kind == "human"), None)
+    if code_at == "accept" and (human is None or not human.required):
+        raise ConfigError(f"{where}: it starts without a code, so its accept step must have a required human (who gives the code)")
+    if irreversible_ok and (human is None or not human.required):
+        raise ConfigError(f"{where}: it declares irreversible_ok, so its accept step must have a required human")
+
+
 def _parse_step(flow: str, t, actions: dict[str, ActionSpec], fparams: dict[str, ParamSpec],
-                earlier: list[FlowStepSpec], failure: bool, policy: "Policy | None" = None) -> FlowStepSpec:
+                earlier: list[FlowStepSpec], failure: bool, policy: "Policy | None" = None,
+                entities: dict[str, str] | None = None, code_at: str = "start") -> FlowStepSpec:
     if not isinstance(t, dict):
         raise ConfigError(f"flow {flow}: steps must be tables")
     sid = t.get("id")
     where = f"flow {flow}, step {sid!r}"
     if not isinstance(sid, str) or not NAME_RE.match(sid):
         raise ConfigError(f"{where}: id must match {NAME_RE.pattern}")
+    if "accept" in t:
+        if failure:
+            raise ConfigError(f"{where}: a failure path can't wait for answers")
+        unknown = set(t) - {"id", "accept", "when", "show", "prompt"}
+        if unknown:
+            raise ConfigError(f"{where}: an accept step has no {sorted(unknown)}")
+        gate = _parse_accept(where, t, entities or {}, earlier, code_at == "accept")
+        when = _parse_when(where, t["when"], earlier) if "when" in t else ("", (), "", ())
+        return FlowStepSpec(sid, "", {}, (0,), when[0], when[1], gate, when[2], when[3])
     if "gate" in t:
         if failure:
             raise ConfigError(f"{where}: a failure path can't wait for answers")
@@ -583,13 +690,17 @@ def restore_point_problems(steps: list[tuple[str, ActionSpec, str, Revert | None
 
 
 def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str, Caller],
-                default_callers: tuple[str, ...], policy: "Policy | None" = None) -> FlowSpec:
+                default_callers: tuple[str, ...], policy: "Policy | None" = None,
+                entities: dict[str, str] | None = None) -> FlowSpec:
     where = f"flow {name}"
     if not NAME_RE.match(name) or not isinstance(t, dict):
         raise ConfigError(f"{where}: the name must match {NAME_RE.pattern} and it must be a table")
-    unknown = set(t) - {"description", "params", "steps", "on_failure", "timeout_minutes", "irreversible_ok", "callers"}
+    unknown = set(t) - {"description", "params", "steps", "on_failure", "timeout_minutes", "irreversible_ok", "callers", "code_at"}
     if unknown:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+    code_at = t.get("code_at", "start")
+    if code_at not in CODE_AT:
+        raise ConfigError(f"{where}: code_at must be one of {CODE_AT}")
     fparams: dict[str, ParamSpec] = {}
     for pname, ptable in (t.get("params") or {}).items():
         if not isinstance(ptable, dict) or "pattern" not in ptable:
@@ -603,7 +714,8 @@ def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str,
         raise ConfigError(f"{where}: steps must be a non-empty array of tables ([[flows.{name}.steps]])")
     steps: list[FlowStepSpec] = []
     for st in raw_steps:
-        steps.append(_parse_step(name, st, actions, fparams, steps, failure=False, policy=policy))
+        steps.append(_parse_step(name, st, actions, fparams, steps, failure=False, policy=policy, entities=entities,
+                                 code_at=code_at))
     of = t.get("on_failure", [])
     revert_on_failure = of == "revert"
     failure: list[FlowStepSpec] = []
@@ -632,6 +744,7 @@ def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str,
         problems = restore_point_problems(known)
         if problems:
             raise ConfigError(f"{where}: {problems[0]}; add one, or set irreversible_ok = \"<why>\"")
+    _check_accept(where, steps, actions, code_at, irreversible_ok)
     minutes = _int(t, "timeout_minutes", 60, 1)
     return FlowSpec(
         name=name,
@@ -644,6 +757,7 @@ def _parse_flow(name: str, t, actions: dict[str, ActionSpec], callers: dict[str,
         irreversible_ok=irreversible_ok,
         callers=_resolve_callers(where, _names(f"{where}: callers", t["callers"]) if "callers" in t else None,
                                  callers, default_callers),
+        code_at=code_at,
     )
 
 
@@ -777,7 +891,8 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         if not set(a.lease_callers) <= set(resolved or ()):
             raise ConfigError(f"action {name}: lease_callers must be a subset of callers")
         actions[name] = dataclasses.replace(a, callers=resolved)
-    flows = {name: _parse_flow(name, t, actions, callers, default_callers, policy)
+    entities = _parse_entities(data.get("entities"))
+    flows = {name: _parse_flow(name, t, actions, callers, default_callers, policy, entities)
              for name, t in (data.get("flows") or {}).items()}
 
     allowed_exes = raw.get("allowed_executables", [])
@@ -835,6 +950,7 @@ def load_config(path: Path, load_secrets_file: bool = True) -> Config:
         preapproved=_parse_preapproved(data.get("preapproved"), actions, flows, callers, default_callers),
         callers=callers,
         flows=flows,
+        entities=entities,
     )
     if load_secrets_file:
         cfg = Config(**{**cfg.__dict__, "secrets": load_secrets(cfg.secrets_file)})

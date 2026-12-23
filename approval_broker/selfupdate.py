@@ -411,7 +411,8 @@ def in_progress(paths: Paths) -> dict | None:
 
 
 def broker_flows(paths: Paths, cfg: dict | None) -> list[str]:
-    """Flows the running broker has journaled (approved and not finished), from its state directory."""
+    """Flows a restart would harm: those the running broker has journaled (approved and not finished), from its
+    state directory, except one that still waits at its accept step."""
     state = Path(cfg["state_dir"]) if cfg and isinstance(cfg.get("state_dir"), str) else paths.spool.parent
     out = []
     try:
@@ -424,6 +425,8 @@ def broker_flows(paths: Paths, cfg: dict | None) -> list[str]:
         except (OSError, ValueError):
             data = {}
         gate = data.get("gate") if isinstance(data, dict) else None
+        if isinstance(data, dict) and data.get("asking") is True and data.get("may_change") is False:
+            continue  # waiting at its accept step: nothing has changed, and it is reported and asked for again
         where = f"paused at gate {gate.get('id')}" if isinstance(gate, dict) else "running"
         out.append(f"{path.stem} ({data.get('flow', '?') if isinstance(data, dict) else '?'}, {where})")
     return out

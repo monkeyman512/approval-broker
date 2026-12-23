@@ -45,7 +45,10 @@ It is designed so that:
   code works once, and a code can't be reused for a second request. Five wrong
   codes lock out approvals for 15 minutes. Replay and lockout state survive
   restarts.
-- **Silence means no.** Undecided requests expire after 10 minutes. If Discord
+- **Silence means no.** Nothing that changes a system runs without a code from
+  you. Undecided requests expire after 10 minutes. (A flow you already gave a
+  code can let you object to a later step, and take silence as a yes; see
+  "Accept steps".) If Discord
   is unreachable, the request fails instead of waiting.
 
 It does **not** protect against:
@@ -293,6 +296,65 @@ when = {gate = "evaluate", choice = ["revert"]}
 - Time spent waiting at a gate doesn't count against the flow's `timeout_minutes`.
 - Flows with gates can't be pre-approved, and a failure path can't contain a gate.
 
+## Accept steps: who must agree before a flow changes anything
+
+By default a flow takes your code before it starts, so before you can see what it found. An accept step moves the
+decision to the point where there is something to read: a preview runs first, then the people and agents on the
+flow's list are asked, and only then does anything change.
+
+```toml
+[entities.alice]                 # a human the flows can ask: the approver (the Discord user IDs and the TOTP secret)
+kind = "human"
+
+[actions.preview]
+before_accept = true             # may run before anyone has accepted; only for revert = "none"
+# ...
+
+[flows.deploy]
+code_at = "accept"               # starts without a code; the default is "start"
+[[flows.deploy.steps]]
+id = "preview"
+action = "preview"
+[[flows.deploy.steps]]
+id = "go"
+accept = {requester = "required(30m)", alice = "required(180m)"}
+show = "preview"                 # everyone is shown this step's output, from the broker
+[[flows.deploy.steps]]
+id = "apply"
+action = "apply"
+```
+
+`requester` is whichever caller asked for the flow. Each entity has one of three settings:
+
+| Setting | Asked? | No answer in time |
+|---|---|---|
+| `no` (or not listed) | no | |
+| `optional(5m)` | yes | counts as an accept |
+| `required(10m)` | yes | the flow ends |
+
+**How it goes:**
+- The requester is asked first, so you see what it found. Its answer is `request-elevated flow answer <id> --gate go
+  --choice accept` (or `deny`). It can still withdraw with `deny` while you decide.
+- You are asked in a **new Discord message** (an edited one sends no notification), with **Accept with code** and
+  **Deny**. Your time starts when that message is delivered. The flow goes on in that message.
+- Anyone's deny ends the flow. So does a skipped accept step (its `when` didn't match): there was nothing to accept.
+- Whenever a flow ends at or before its accept step, nothing was changed, and no failure path runs.
+
+**Rules.** A config that breaks one of these doesn't load:
+- `code_at = "accept"` needs a `required` human at the accept step, who enters the code there. With the default, the code
+  was given at the start and the accept step takes a button press.
+- Before the accept step only actions marked `before_accept = true` may run, and those must be read-only.
+- A flow with `irreversible_ok` needs a `required` human at its accept step.
+- One accept step per flow, one human entity (there is one TOTP secret), and no gate before the accept step.
+
+**Also:**
+- `optional` silence only counts while the broker is connected to Discord. If it isn't when your time runs out, the
+  flow waits for a real answer instead.
+- A waiting flow locks nothing, and a self-update may interrupt it. Accepting is refused while another request is still
+  changing one of its targets.
+- Flows that start without a code count against `max_requests_per_hour`, and one flow runs at a time.
+- Every answer is in the audit log, with the flow's fingerprint and a hash of the output that was shown.
+
 ## Callers: who may ask
 
 Without `[callers]`, any client that reaches the port (and has the optional `api_token`) may use everything,
@@ -376,13 +438,14 @@ See `docs/claude-usage.md` for text to put in the agent's instructions.
 | GET | `/v1/requests/{id}?wait=N` | long-poll up to 55s for a status change |
 | POST | `/v1/flows` | `{"flow": "...", "params": {...}, "reason": "..."}` |
 | GET | `/v1/flows/{id}?wait=N` | long-poll for the next step, a pause, or the end |
-| POST | `/v1/flows/{id}/answer` | `{"gate": "...", "choice": "...", "reason": "..."}` (the agent's answer at a pause) |
+| POST | `/v1/flows/{id}/answer` | `{"gate": "...", "choice": "...", "reason": "..."}` (the agent's answer at a pause, or `accept` / `deny` at an accept step) |
 | GET | `/v1/requests/{id}/output?stream=stdout\|stderr&offset=N&length=N` | a cut-short result in full, from the spool: raw bytes, size in `X-Total-Bytes` (up to 4 MiB per call) |
 | GET | `/v1/flows/{id}/steps/{step}/output?stream=…&offset=N[&failure=1]` | the same for a flow step |
 | GET | `/v1/updates/{id or latest}?wait=N` | self-update results (read-only) |
 
 Who may ask is decided by `[callers]` (address plus token), or, without it, the
-optional shared `api_token`. Nothing in the API can approve anything.
+optional shared `api_token`. Nothing in the API can approve anything: a requester's
+"accept" never replaces a human's code.
 
 ## Limitations
 

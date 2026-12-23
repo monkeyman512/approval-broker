@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import hashlib
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ from typing import Awaitable, Callable, Protocol
 from . import executor, selfupdate
 from .audit import AuditLog
 from .commands import CommandPlan, RequestError, plan_action, plan_raw
-from .config import PLACEHOLDER_RE, Config
+from .config import PLACEHOLDER_RE, REQUESTER, Config
 from .flows import FlowPlan, StepPlan, plan_flow
 from .spool import Spool, key_for
 from .totp import TotpGuard
@@ -105,6 +106,7 @@ class Request:
 STEP_WAITING, STEP_RUNNING, STEP_OK, STEP_UNCHANGED, STEP_FAILED, STEP_SKIPPED, STEP_PAUSED = (
     "waiting", "running", "succeeded", "unchanged", "failed", "skipped", "paused")
 GATE_POLL_SECONDS = 0.2  # how often a paused flow checks its deadlines (answers wake it at once)
+ASK_RETRY_SECONDS = 30  # an accept step's message that couldn't be delivered is tried again this often
 
 
 SHOW_LIMIT = 1800  # characters of a step's output a gate carries (Discord shows less; the API all of this)
@@ -143,7 +145,8 @@ class FlowRun:
     failed_step: str = ""
     abort_requested_by: int | None = None
     note: str = ""
-    gate: dict | None = None  # the open pause point (see Broker._gate)
+    gate: dict | None = None  # the open pause point (see Broker._gate and Broker._accept)
+    accepted: bool = False  # its accept step went through (flows without one: see may_change)
     started_at: float | None = None  # when its first step started (after approval)
     finished_at: float | None = None
     version: int = 0  # bumped on every change a long poll should report
@@ -155,13 +158,25 @@ class FlowRun:
         for s in self.plan.steps:
             self.steps.setdefault(s.id, {"status": STEP_WAITING, "result": None})
 
+    @property
+    def may_change(self) -> bool:
+        """False until a flow's accept step went through: it has run only read-only steps, so it locks nothing and
+        there is nothing to undo."""
+        return self.accepted or self.plan.accept_step is None
+
+    @property
+    def asking(self) -> bool:
+        """Waiting at its accept step."""
+        return self.gate is not None and bool(self.gate.get("accept"))
+
     def gate_view(self) -> dict | None:
         g = self.gate
         if g is None:
             return None
         return {"id": g["id"], "prompt": g["prompt"], "choices": g["choices"], "on_timeout": g["on_timeout"],
                 "deadline": g["deadline"], "phase": g["phase"], "answer": g.get("answer"),
-                "review_mode": g.get("review_mode"), "review_deadline": g.get("review_deadline"), "show": g.get("show")}
+                "review_mode": g.get("review_mode"), "review_deadline": g.get("review_deadline"), "show": g.get("show"),
+                "accept": g.get("accept"), "takes_code": bool(g.get("takes_code"))}
 
     def view(self) -> dict:
         return {
@@ -186,6 +201,7 @@ class FlowRun:
             "expires_at": self.expires_at,
             "decided_at": self.decided_at,
             "abort_requested": self.abort_requested_by is not None,
+            "may_change": self.may_change,
             "note": self.note,
         }
 
@@ -195,6 +211,9 @@ class Notifier(Protocol):
     async def update(self, req: Request) -> None: ...
     # Optional: async def announce(self, req: Request) -> None  (a pre-approved run, without a notification)
     # Flows: async def post_flow(run), update_flow(run), announce_flow(run); async def notice(text)
+    # Accept steps: async def post_flow_quiet(run) (a flow that starts without a code: no notification yet),
+    # async def ask_flow(run) (a NEW message, so the human is notified; raises if it wasn't delivered) and
+    # def reachable() -> bool (the human could answer now: silence only counts as an accept while this is true)
 
 
 Runner = Callable[..., Awaitable[executor.ExecResult]]  # (plan, output_limit, spool=None, spool_limit=0)
@@ -286,14 +305,32 @@ class Broker:
             if busy:
                 return (f"request {busy.id} ({busy.plan.action or 'command'}) is {busy.status.value}; "
                         "let it finish before updating the broker")
-            if flow is not None and flow.status is not Status.PENDING:
+            if flow is not None and flow.status is not Status.PENDING and not flow.asking:  # asking: nothing to lose
                 return f"flow {flow.id} ({flow.plan.flow}) is {flow.status.value}; finish or abort it before updating the broker"
             return ""
-        if flow is None or flow.status is Status.PENDING:
+        if flow is None or flow.status is Status.PENDING or not flow.may_change:
             return ""
-        target = PLACEHOLDER_RE.sub(lambda m: plan.params[m.group(1)], spec.target)
-        if target and target in flow.plan.targets and spec.revert.resolve(plan.params).kind != "none":
+        target = self._changes(plan)
+        if target and target in flow.plan.targets:
             return f"{target} is locked by flow {flow.id} ({flow.plan.flow}) until it finishes"
+        return ""
+
+    def _changes(self, plan: CommandPlan) -> str:
+        """The target this request changes ("" when it is read-only or names none)."""
+        if plan.kind != "action":
+            return ""
+        spec = self.cfg.actions[plan.action]
+        if spec.revert.resolve(plan.params).kind == "none":
+            return ""
+        return PLACEHOLDER_RE.sub(lambda m: plan.params[m.group(1)], spec.target)
+
+    def _accept_conflict(self, run: FlowRun) -> str:
+        """Why this flow can't start changing things now ("" if it can): it held no lock while it waited."""
+        if busy := self.updating():
+            return busy
+        for r in self.requests.values():
+            if r.status in (Status.APPROVED, Status.RUNNING) and self._changes(r.plan) in run.plan.targets:
+                return f"request {r.id} ({r.plan.action}) is still running on {self._changes(r.plan)}"
         return ""
 
     def _count(self, now: float) -> None:
@@ -540,16 +577,25 @@ class Broker:
             self.audit.write("preapproved", flow_id=run.id, rule=rule.name, fingerprint=plan.fingerprint)
             self._spawn(self._execute_flow(run))
             return run
+        no_code_yet = plan.code_at == "accept"
+        if no_code_yet and (busy := self.updating()):
+            raise RateLimited(f"can't start now: {busy}")
         self._count(now)
-        run = FlowRun(secrets.token_hex(6), plan, reason, client, caller, now, now + self.cfg.policy.request_ttl_seconds)
+        run = FlowRun(secrets.token_hex(6), plan, reason, client, caller, now, now + self.cfg.policy.request_ttl_seconds,
+                      status=Status.APPROVED if no_code_yet else Status.PENDING)
         self.flows[run.id] = run
         self.audit.write("flow_submitted", flow=run.view(), reason=reason, client=client, caller=caller)
         try:
-            await self.notifier.post_flow(run)
+            quiet = getattr(self.notifier, "post_flow_quiet", None) if no_code_yet else None
+            await (quiet or self.notifier.post_flow)(run)
         except Exception as e:  # noqa: BLE001 - nobody can approve it
             log.exception("failed to post flow %s", run.id)
             self._finish_flow(run, Status.ERROR, note=f"could not notify approver: {e}")
             raise Unavailable("could not deliver the request to the approver") from e
+        if no_code_yet:  # its steps up to the accept step are read-only; nothing else runs before the code
+            self.audit.write("flow_started_without_code", flow_id=run.id, fingerprint=plan.fingerprint)
+            self._journal(run)
+            self._spawn(self._execute_flow(run))
         return run
 
     def get_flow(self, flow_id: str) -> FlowRun | None:
@@ -624,6 +670,8 @@ class Broker:
         self.audit.write("flow_abort_requested", flow_id=run.id, user_id=user_id, step=run.current)
         self._bump(run)
         self._spawn(self._safe_flow_update(run))
+        if not run.may_change:
+            return f"Stopping `{run.id}`. Nothing has been changed."
         if run.gate is not None:
             return f"Aborting `{run.id}`: it stops waiting at {run.gate['id']}, then the failure path runs."
         return f"Aborting `{run.id}`: the running step finishes first, then the failure path runs."
@@ -648,12 +696,15 @@ class Broker:
         if run is None or (self.cfg.callers and run.caller != caller):
             raise RequestError("unknown flow")
         g, step = self._open_gate(run, gate_id)
-        if g["phase"] != "waiting":
+        withdraws = bool(step.gate.accept) and choice == "deny" and g["phase"] == "review"
+        if g["phase"] != "waiting" and not withdraws:
             raise RequestError(f"{gate_id} already has an answer ({g['phase']})")
         if choice not in step.gate.choices:
             raise RequestError(f"choice must be one of {list(step.gate.choices)}")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > self.cfg.policy.max_reason_chars:
             raise RequestError("a non-empty 'reason' (what you found) is required")
+        if step.gate.accept:
+            return self._requester_answers(run, g, choice, reason.strip(), caller)
         now = self.clock()
         mode = step.gate.review[choice]
         g["answer"] = {"choice": choice, "reason": reason.strip(), "by": caller or "agent", "at": now}
@@ -679,6 +730,8 @@ class Broker:
             g, step = self._open_gate(run, gate_id)
         except RequestError as e:
             raise DecisionError(str(e)) from None
+        if step.gate.accept:
+            raise DecisionError("that is an accept step: use Accept or Deny")
         if g["phase"] == "answered" or choice not in step.gate.choices:
             raise DecisionError("that gate is already settled" if g["phase"] == "answered" else "not one of its choices")
         g.update(phase="answered", chosen=choice, chosen_by="approver")
@@ -698,7 +751,7 @@ class Broker:
             g, step = self._open_gate(run, gate_id)
         except RequestError as e:
             raise DecisionError(str(e)) from None
-        if g["phase"] != "review":
+        if step.gate.accept or g["phase"] != "review":
             raise DecisionError("there is no answer waiting for review")
         ans = g["answer"]["choice"]
         if allow:
@@ -760,6 +813,170 @@ class Broker:
         self._bump(run)
         return choice
 
+    # ----- accept steps ------------------------------------------------
+    # Who must agree before a flow changes anything, asked one after the other: the requester, then the human. A
+    # gate with the choices accept and deny, except that every answer other than "all accepted" ends the flow, and
+    # that only read-only steps can have run before it (config._check_accept, and _execute_flow checks it again).
+
+    def _settle(self, run: FlowRun, entry: dict, answer: str, by: str, **audit) -> None:
+        """Record one entity's answer. No awaits: with the last accept, the flow may change things from here on."""
+        g = run.gate
+        entry.update(answer=answer, by=by, at=self.clock())
+        if answer == "accept" and all(e["answer"] == "accept" for e in g["accept"]):
+            run.accepted = True
+        shown = (g.get("show") or {}).get("text")
+        self.audit.write("accept_answered", flow_id=run.id, gate=g["id"], entity=entry["entity"], answer=answer, by=by,
+                         fingerprint=run.plan.fingerprint,
+                         shown_sha256=hashlib.sha256(shown.encode()).hexdigest() if shown is not None else None, **audit)
+        self._bump(run)
+
+    def _requester_answers(self, run: FlowRun, g: dict, choice: str, reason: str, caller: str) -> FlowRun:
+        """The requester accepts or denies on its turn. Later, while the human decides, it can still withdraw."""
+        entry = next((e for e in g["accept"] if e["kind"] == REQUESTER), None)
+        g["answer"] = {"choice": choice, "reason": reason, "by": caller or "agent", "at": self.clock()}
+        if entry is None or g["phase"] == "review":
+            g["withdrawn"] = True
+            self.audit.write("accept_withdrawn", flow_id=run.id, gate=g["id"], caller=caller, reason=reason)
+            self._bump(run)
+        else:
+            self._settle(run, entry, choice, "answered", caller=caller, reason=reason)
+        return run
+
+    def _human_turn(self, flow_id: str, gate_id: str, user_id: int) -> tuple[FlowRun, dict]:
+        if user_id not in self.cfg.approver_user_ids:
+            self.audit.write("unauthorized_decision", flow_id=flow_id, user_id=user_id)
+            raise DecisionError("you are not an approver for this broker")
+        run = self.flows.get(flow_id)
+        if run is None:
+            raise DecisionError("unknown flow (the broker may have restarted)")
+        g = run.gate
+        if g is None or g["id"] != gate_id or not g.get("accept") or run.status is not Status.RUNNING:
+            raise DecisionError("that flow isn't waiting for you to accept it")
+        entry = next((e for e in g["accept"] if e["kind"] == "human"), None)
+        if entry is None or g["phase"] != "review" or g.get("withdrawn") or run.abort_requested_by is not None:
+            raise DecisionError("that flow isn't waiting for you to accept it")
+        if entry["answer"] is not None or self.clock() >= g["review_deadline"]:
+            raise DecisionError("that is already settled")
+        return run, entry
+
+    def accept_flow(self, flow_id: str, gate_id: str, user_id: int, code: str = "") -> str:
+        """The human accepts: with the code when none was given at the start."""
+        run, entry = self._human_turn(flow_id, gate_id, user_id)
+        if conflict := self._accept_conflict(run):
+            raise DecisionError(f"can't go ahead now: {conflict}. Try again when it's done")
+        if run.gate["takes_code"]:
+            result = self.guard.verify(code)
+            if not result.ok:
+                self.audit.write("totp_rejected", flow_id=run.id, user_id=user_id, reason=result.reason)
+                raise DecisionError(f"not accepted: {result.reason}")
+            run.decided_by, run.decided_at = user_id, self.clock()
+        self._settle(run, entry, "accept", "with the code" if run.gate["takes_code"] else "answered", user_id=user_id)
+        return f"Accepted flow `{run.id}`. Its progress and result are on the flow's message, not in this reply."
+
+    def deny_accept(self, flow_id: str, gate_id: str, user_id: int) -> str:
+        run, entry = self._human_turn(flow_id, gate_id, user_id)
+        run.decided_by, run.decided_at = user_id, self.clock()
+        self._settle(run, entry, "deny", "answered", user_id=user_id)
+        return f"Denied flow `{run.id}`. Nothing was changed."
+
+    def _reachable(self) -> bool:
+        check = getattr(self.notifier, "reachable", None)
+        return bool(check()) if check is not None else True
+
+    async def _deliver(self, run: FlowRun) -> bool:
+        ask = getattr(self.notifier, "ask_flow", None)
+        if ask is None:
+            return False
+        try:
+            await ask(run)
+            return True
+        except Exception:  # noqa: BLE001 - tried again; silence never counts for a message nobody got
+            log.exception("could not ask about flow %s", run.id)
+            return False
+
+    async def _accept(self, run: FlowRun, step: StepPlan) -> tuple[Status, str] | None:
+        """Ask everyone on the accept list. None: all agreed. Otherwise how the flow ends, and why."""
+        spec, now = step.gate, self.clock()
+        entries = [{"entity": e.entity, "kind": e.kind, "required": e.required, "seconds": e.seconds, "answer": None,
+                    "by": None, "at": None} for e in spec.accept]
+        run.gate = {"id": step.id, "prompt": spec.prompt, "choices": list(spec.choices), "on_timeout": spec.on_timeout,
+                    "deadline": now + spec.timeout_seconds, "phase": "waiting", "answer": None, "accept": entries,
+                    "takes_code": spec.takes_code}
+        if spec.show:
+            run.gate["show"] = {"step": spec.show, "text": shown_output(run.steps[spec.show]["result"])}
+        run.current = step.id
+        run.steps[step.id].update(status=STEP_PAUSED, started_at=now)
+        self.audit.write("gate_waiting", flow_id=run.id, gate=step.id, accept=[e.describe() for e in spec.accept])
+        self._journal(run)
+        end = None
+        for entry in entries:
+            end = await self._ask(run, entry)
+            if end is not None:
+                break
+        if end is None and (conflict := self._accept_conflict(run)):  # a human who answered was told, and could wait
+            end = (Status.ERROR, f"can't go ahead now: {conflict}; nothing was changed")
+        if end is not None:
+            run.accepted = False
+        run.steps[step.id].update(
+            status=STEP_OK, ended_at=self.clock(), choice="accept" if end is None else "deny",
+            chosen_by=", ".join(f"{e['entity']}: {e['answer']} ({e['by']})" for e in entries if e["answer"]) or "nobody answered")
+        if run.gate.get("answer"):
+            run.steps[step.id]["answer"] = run.gate["answer"]
+        self.audit.write("gate_closed", flow_id=run.id, gate=step.id, choice=run.steps[step.id]["choice"],
+                         by=run.steps[step.id]["chosen_by"], note=end[1] if end else "")
+        run.gate = None
+        run.current = ""
+        self._bump(run)
+        return end
+
+    async def _ask(self, run: FlowRun, entry: dict) -> tuple[Status, str] | None:
+        """One entity's turn. Its time starts when it has been asked. None: it accepted, or may be taken to have."""
+        g, human = run.gate, entry["kind"] == "human"
+        who, give_up = entry["entity"], self.clock() + self.cfg.policy.request_ttl_seconds
+        delivered, retry_at = not human, 0.0
+        g["phase"] = "review" if human else "waiting"
+        if human:
+            g["review_mode"] = f"{who}: {'required' if entry['required'] else 'optional'}" + (", with the code" if g["takes_code"] else "")
+        g["review_deadline" if human else "deadline"] = self.clock() + entry["seconds"]
+        self._bump(run)
+        if not human:
+            await self._safe_flow_update(run)
+        while True:
+            now = self.clock()
+            if run.abort_requested_by is not None:
+                return Status.ABORTED, "stopped by the approver; nothing was changed"
+            if g.get("withdrawn"):
+                return Status.ABORTED, "withdrawn by the requester; nothing was changed"
+            if entry["answer"] == "accept":
+                return None
+            if entry["answer"] == "deny":
+                return ((Status.DENIED, f"denied by {who}; nothing was changed") if human else
+                        (Status.ABORTED, "the requester didn't accept it; nothing was changed"))
+            if not delivered and now >= retry_at:
+                g["review_deadline"] = now + entry["seconds"]
+                delivered = await self._deliver(run)
+                retry_at = now + ASK_RETRY_SECONDS
+                continue
+            if not delivered and now >= give_up:
+                return Status.ERROR, f"couldn't reach {who}; nothing was changed"
+            if delivered and now >= g["review_deadline" if human else "deadline"]:
+                if entry["required"]:
+                    return ((Status.EXPIRED if human else Status.ABORTED),
+                            f"{who} didn't answer in time; nothing was changed")
+                if not human or self._reachable():
+                    self._settle(run, entry, "accept", "no answer in time")
+                    return None
+                # Discord is down now: this silence may be a message that can't be answered. Wait for a real answer.
+                entry["required"] = True
+                g["review_deadline"] = now + self.cfg.policy.request_ttl_seconds
+                self.audit.write("accept_now_required", flow_id=run.id, gate=g["id"], entity=who, why="not reachable")
+                self._bump(run)
+            run.wake.clear()
+            try:
+                await asyncio.wait_for(run.wake.wait(), GATE_POLL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+
     def _step_ok(self, step: StepPlan, result: executor.ExecResult) -> bool:
         return not result.error and result.exit_code is not None and (
             result.exit_code in step.ok_exit or result.exit_code == step.unchanged_exit)
@@ -795,7 +1012,23 @@ class Broker:
             if skip:
                 state["status"] = STEP_SKIPPED
                 self.audit.write("flow_step", flow_id=run.id, step=step.id, status=STEP_SKIPPED)
+                if step.gate is not None and step.gate.accept:  # nobody was asked, so nothing after it may run
+                    self._finish_flow(run, Status.SUCCEEDED, note="there was nothing to accept; nothing was changed")
+                    return
                 continue
+            if step.gate is not None and step.gate.accept:
+                paused = self.clock()
+                end = await self._accept(run, step)
+                deadline += self.clock() - paused
+                if end is not None:
+                    self._finish_flow(run, end[0], note=end[1])
+                    return
+                await self._safe_flow_update(run)
+                continue
+            if not run.may_change and not step.before_accept:
+                # The config can't express this (config._check_accept); if it happens anyway, stop before the step.
+                self._finish_flow(run, Status.ERROR, note=f"refused: step {step.id} would run before anyone accepted")
+                return
             if step.gate is not None:
                 paused = self.clock()
                 choice = await self._gate(run, step)
@@ -830,6 +1063,9 @@ class Broker:
             self._finish_flow(run, Status.SUCCEEDED)
             return
         aborted = run.abort_requested_by is not None and stop.startswith("aborted")
+        if not run.may_change:  # only read-only steps ran: nothing to undo, and nobody approved a failure path
+            self._finish_flow(run, Status.ABORTED if aborted else Status.FAILED, note=f"{stop}; nothing was changed")
+            return
         await self._failure_path(run, changed)
         self._finish_flow(run, Status.ABORTED if aborted else Status.FAILED, note=stop)
 
@@ -915,6 +1151,7 @@ class Broker:
             data = {"id": run.id, "flow": run.plan.flow, "params": run.plan.params, "status": run.status.value,
                     "current": run.current, "steps": {k: v["status"] for k, v in run.steps.items()},
                     "gate": {"id": run.gate["id"], "phase": run.gate["phase"]} if run.gate else None,
+                    "asking": run.asking, "may_change": run.may_change,
                     "failure_steps": [{"id": f["id"], "status": f["status"]} for f in run.failure_steps],
                     "revert_on_failure": run.plan.revert_on_failure,
                     "on_failure": [s.summary() for s in run.plan.on_failure]}
@@ -944,10 +1181,13 @@ class Broker:
                 "; ".join(data.get("on_failure") or []) or "none")
             where = (f"while waiting for an answer at {data['gate']['id']}" if data.get("gate")
                      else f"during step {data.get('current') or '?'}")
+            if data.get("may_change") is False:
+                failure = ""
             report = (f"Flow {data.get('id')} ({data.get('flow', '?')} {data.get('params', {})}) was interrupted when "
                       f"the broker stopped, {where}. Finished: {', '.join(done) or 'none'}. "
-                      f"Not finished: {', '.join(pending) or 'none'}. Its failure path ({failure}) did not run; "
-                      "nothing is resumed automatically.")
+                      f"Not finished: {', '.join(pending) or 'none'}. "
+                      + (f"Its failure path ({failure}) did not run; nothing is resumed automatically." if failure else
+                         "Nobody had accepted it yet, so nothing was changed; ask for it again."))
             self.audit.write("flow_interrupted", flow_id=data.get("id"), journal=data)
             reports.append(report)
             try:

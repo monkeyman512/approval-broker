@@ -34,6 +34,10 @@ broker. A human approves each request in Discord with a one-time code.
   with `request-elevated flow answer ID --gate NAME --choice CHOICE --reason "what you found"`, and follow
   it with `request-elevated flow status ID --wait`. Pick the choice your results support; the approver may
   review it. Without an answer in time the flow takes its safe default.
+- Some flows start without a code: they run a read-only preview, then stop at an accept step, also with exit 4. Read the
+  preview's output (it is printed), then answer `--choice accept` if it matches what you asked for, or `--choice deny`
+  if it doesn't. Your accept only means "I checked it"; the approver then decides with their own code. If the request
+  turns out to be wrong while they decide, withdraw it with `--choice deny`. Nothing changes before they accept.
 - 66 means this host may not use that action or flow. Don't look for another way to do it.
 - When a result says "output cut short here ... all of it: request-elevated output ...", run that command to
   save the full output to files, then search them (grep) instead of asking for the action again. It needs no
