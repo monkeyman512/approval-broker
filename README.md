@@ -464,3 +464,6 @@ optional shared `api_token`. Nothing in the API can approve anything: a requeste
 python3 -m venv .venv && .venv/bin/pip install -e .
 .venv/bin/python -m unittest discover -s tests -t .
 ```
+
+[docs/design.md](docs/design.md) has the design requirements every change must meet (such as support for several messaging
+platforms), and ideas that aren't decided yet.
