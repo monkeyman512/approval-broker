@@ -489,13 +489,13 @@ class AcceptTests(unittest.IsolatedAsyncioTestCase):
         await self.to_human(run)
         embed = render_flow_embed(run)
         self.assertTrue(embed.title.startswith("Accept flow"))
-        self.assertEqual(embed.fields[0].name, "Output of step preview (from the broker, not the agent)")
-        self.assertIn("gpu-01: 2 changes", embed.fields[0].value)
-        self.assertIn("written by the agent, not verified", embed.fields[1].name)
-        self.assertIn("two changes, as expected", embed.fields[1].value)
-        self.assertIn("✓ `requester` (required): accept, answered", embed.fields[2].value)
-        self.assertIn("⏸ `boss` (required): waiting", embed.fields[2].value)
-        self.assertIn("it stops", embed.fields[2].value)
+        self.assertTrue(embed.description.startswith("**Output of step preview** (from the broker, not the agent)\n```\ngpu-01: 2 changes"))
+        self.assertIn("written by the agent, not verified", embed.fields[0].name)
+        self.assertIn("two changes, as expected", embed.fields[0].value)
+        self.assertIn("✓ `requester` (required): accept, answered", embed.fields[1].value)
+        self.assertIn("⏸ `boss` (required): waiting", embed.fields[1].value)
+        self.assertIn("it stops", embed.fields[1].value)
+        self.assertNotIn("look host=gpu-01", embed.description)  # only what is still to run
         self.assertIn("svc op=stop host=gpu-01 unit=a.service", embed.description)  # everything the code covers
         self.assertIn("svc op=start host=gpu-01 unit=a.service", embed.description)  # the failure path too
         self.assertIn(run.plan.fingerprint, " ".join(f.value for f in embed.fields))
@@ -510,7 +510,7 @@ class AcceptTests(unittest.IsolatedAsyncioTestCase):
         run = await self.soft()
         await self.to_human(run)
         self.assertEqual([b.label for b in FlowRunningView(self.broker, run.id).children], ["Accept", "Deny"])
-        self.assertIn("it goes ahead", render_flow_embed(run).fields[2].value)
+        self.assertIn("it goes ahead", render_flow_embed(run).fields[1].value)
         self.broker.deny_accept(run.id, "go", APPROVER)
 
     async def test_every_machine_is_listed_when_accepting(self):
@@ -519,9 +519,16 @@ class AcceptTests(unittest.IsolatedAsyncioTestCase):
         run = await self.deploy()
         await self.to_human(run)
         text = render_flow_embed(run).description
-        self.assertIn("gpu-02", text)
+        self.assertIn("For each machine, in order: gpu-01, gpu-02", text)  # the same steps: said once
         self.assertIn("svc op=stop", text)
         self.assertNotIn("pending", text)
+        run.reason, run.gate["show"]["text"] = "r" * 1000, "preview line\n" * 130
+        run.gate["answer"]["reason"] = "a" * 1000
+        embed = render_flow_embed(run)  # the longest message still fits, and keeps the output at the top
+        self.assertLessEqual(len(embed), 6000)
+        self.assertLessEqual(len(embed.description), 4096)
+        self.assertEqual(embed.description.count("```") % 2, 0)
+        self.assertGreater(embed.description.count("preview line"), 80)
         self.broker.deny_accept(run.id, "go", APPROVER)
 
 

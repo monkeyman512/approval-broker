@@ -125,11 +125,11 @@ def fmt_duration(seconds: float) -> str:
     return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
 
 
-def _groups(plan) -> list[tuple[str, list[StepPlan]]]:
+def _groups(steps) -> list[tuple[str, list[StepPlan]]]:
     """Consecutive steps on the same target form a group (a machine). A step without a target (a gate, a
     general check) belongs to the group before it."""
     groups: list[tuple[str, list[StepPlan]]] = []
-    for s in plan.steps:
+    for s in steps:
         if groups and (s.target == groups[-1][0] or not s.target):
             groups[-1][1].append(s)
         else:
@@ -248,9 +248,10 @@ def _grouped_lines(run: FlowRun, groups: list[tuple[str, list[StepPlan]]], askin
 
 
 def _accept_fields(embed: discord.Embed, run: FlowRun) -> None:
-    """The open accept step, first in the message: what the broker shows, what the requester says, who still decides."""
+    """The open accept step, before the other fields: what the broker shows, what the requester says, who still
+    decides. (On the approver's turn the output is at the very top, in the description.)"""
     g = run.gate
-    if g.get("show"):
+    if g.get("show") and g["phase"] != "review":
         embed.add_field(name=f"Output of step {g['show']['step']} (from the broker, not the agent)", inline=False,
                         value=code_block(g["show"]["text"], 1000))
     a = g.get("answer")
@@ -273,15 +274,18 @@ def _accept_fields(embed: discord.Embed, run: FlowRun) -> None:
 
 def render_flow_embed(run: FlowRun) -> discord.Embed:
     plan = run.plan
-    groups = _groups(plan)
+    asking = run.asking and run.gate["phase"] == "review"  # the approver decides now, as on a request
+    steps = plan.steps
+    if asking:  # what accepting covers: everything after the accept step (the rest has run and changed nothing)
+        steps = steps[steps.index(plan.accept_step) + 1:]
+    groups = _groups(steps)
     grouped = len([t for t, _ in groups if t]) >= 2
-    asking = run.asking and run.gate["phase"] == "review"  # the approver decides now: show the whole plan, like a request
     numbers = {s.id: i for i, s in enumerate(plan.steps, 1)}
     if grouped:
         lines = _grouped_lines(run, groups, asking)
     else:
         lines = [_step_line(numbers[s.id], s, numbers, run.steps[s.id]["status"] if run.status is not Status.PENDING else "",
-                            run.steps[s.id]) for s in plan.steps]
+                            run.steps[s.id]) for s in steps]
     if plan.revert_on_failure:
         reverts = [f"{s.id}: {s.revert_plan.display if s.revert_plan else s.revert.kind}" for s in plan.steps
                    if s.revert.kind not in ("none", "transient")]
@@ -296,12 +300,16 @@ def render_flow_embed(run: FlowRun) -> discord.Embed:
             continue  # shown under its machine
         lines.append(f"{STEP_MARK.get(f['status'], ' ')}    {f['summary']}" + (f" - {f['note']}" if f.get("note") else ""))
     lines.append("↺ revertible  • read-only or transient  ⚠ irreversible  ⏸ pause for an answer")
+    body = code_block("\n".join(lines), 3900)
+    if asking and run.gate.get("show"):  # what was found comes first; what accepting runs, below it
+        body = (f"**Output of step {run.gate['show']['step']}** (from the broker, not the agent)\n"
+                f"{code_block(run.gate['show']['text'], 1200)}\n**Accepting runs this**\n{code_block(chr(10).join(lines), 2500)}")
     title = "Accept flow" if asking else {Status.PENDING: "Flow request"}.get(run.status, "Flow")
     if run.preapproved_by:
         title = "Pre-approved flow"
     embed = discord.Embed(
         title=f"{title} {run.id}: {plan.flow}",
-        description=code_block("\n".join(lines), 3900),
+        description=body,
         color=COLORS[Status.PENDING if asking else run.status],
         timestamp=dt.datetime.fromtimestamp(run.created_at, dt.timezone.utc),
     )
