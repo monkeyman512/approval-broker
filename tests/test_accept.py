@@ -541,11 +541,23 @@ class AcceptTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FakeMessage:
+    fail_edits = deleted = False
+
     def __init__(self, sent):
         self.sent, self.edits = sent, []
 
     async def edit(self, **kw):
+        if self.fail_edits:
+            raise RuntimeError("edit refused")
         self.edits.append(kw)
+
+    async def delete(self):
+        self.deleted = True
+
+    @property
+    def view(self):
+        """What it shows now."""
+        return next((e["view"] for e in reversed(self.edits) if e.get("view")), self.sent.get("view"))
 
 
 class FakeChannel:
@@ -574,11 +586,11 @@ class DiscordAcceptTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.005)
         self.assertEqual([m.sent.get("silent") for m in notifier.channel.messages], [True])
         broker.answer_gate(run.id, "go", "accept", "fine")
-        while len(notifier.channel.messages) < 2:
+        while len(notifier.channel.messages) < 2 or not notifier.channel.messages[1].edits:
             await asyncio.sleep(0.005)
         first, second = notifier.channel.messages
-        self.assertFalse(second.sent.get("silent"))  # this one notifies
-        self.assertEqual([b.label for b in second.sent["view"].buttons], ["Accept with code", "Deny"])
+        self.assertEqual(second.sent, {"content": "deploy: 0 · gpu-01"})  # this one notifies, with a text for the lock screen
+        self.assertEqual([b.label for b in second.view.buttons], ["Accept with code", "Deny"])
         while not (first.edits and not first.edits[-1]["view"].buttons):
             await asyncio.sleep(0.005)
         self.assertIn("newer message", first.edits[-1]["view"].card.state)

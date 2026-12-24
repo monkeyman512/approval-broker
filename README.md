@@ -76,6 +76,8 @@ service-restart: nginx · web-01
 - **Always visible:** the action and its target, and warnings: a free-form command (with the command itself), something
   that can't be undone, and the lines an accept step's shown output marks with ⚠.
 - **Color is only for what needs attention:** orange asks for your answer, red is a problem. Everything else has none.
+- **Notifications** show the title. Discord leaves out the text for messages with foldable parts, so a request is sent as
+  plain text and becomes this layout right after. Only messages that need you, or report a problem, notify.
 - **Too long for Discord:** the message says so, and **Show everything** sends the full text as a file only you see.
 
 ## Two kinds of request

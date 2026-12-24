@@ -54,6 +54,12 @@ def plain(text: str, limit: int = 400) -> str:
     return text.replace("<", "<\u200b").replace("@", "@\u200b")
 
 
+def notification_text(text: str) -> str:
+    """For the lock screen: no backslashes, because it may be shown as it is. Mentions still can't work."""
+    text = " ".join(text.split())
+    return (text if len(text) <= 200 else text[:199] + "…").replace("<", "<\u200b").replace("@", "@\u200b")
+
+
 class Fold(discord.ui.Item):
     """Discord's Collapsible (component type 24). discord.py doesn't have it as of 2.7.1; replace this with the
     library's own once a release does. Text only: buttons stay outside, where they're always visible."""
@@ -347,6 +353,22 @@ class DiscordNotifier:
         assert self.channel is not None
         return await self.channel.send(view=view, **kw)
 
+    async def _send_notifying(self, view: discord.ui.LayoutView, text: str) -> discord.Message:
+        """A message the approver should notice. Discord sends notifications without any text for messages like ours
+        (discord-api-docs issue 7854), so it goes out as plain text, and becomes the card right after. Once Discord
+        has fixed that, _send is enough."""
+        assert self.channel is not None
+        msg = await self.channel.send(content=notification_text(text))
+        try:
+            await msg.edit(content=None, view=view)
+        except Exception:  # without its buttons it's no use, and the caller has to know that nobody can answer
+            try:
+                await msg.delete()
+            except discord.DiscordException:
+                log.exception("could not delete a message that has no buttons")
+            raise
+        return msg
+
     def _request_view(self, req: Request) -> CardView:
         assert self.broker is not None
         return CardView(request_card(req, self.broker.cfg.actions.get(req.plan.action)), self.broker, req.id)
@@ -355,7 +377,8 @@ class DiscordNotifier:
         return CardView(flow_card(run), self.broker, run.id, flow=True)
 
     async def post(self, req: Request) -> None:
-        req.notify_ref = await self._send(self._request_view(req))
+        view = self._request_view(req)
+        req.notify_ref = await self._send_notifying(view, str(view.card.title))
 
     async def announce(self, req: Request) -> None:
         """A pre-approved request that ran: on record in the channel, but sent silently (no notification)."""
@@ -366,7 +389,8 @@ class DiscordNotifier:
             await req.notify_ref.edit(view=self._request_view(req))
 
     async def post_flow(self, run: FlowRun) -> None:
-        run.notify_ref = await self._send(self._flow_view(run))
+        view = self._flow_view(run)
+        run.notify_ref = await self._send_notifying(view, str(view.card.title))
 
     async def post_flow_quiet(self, run: FlowRun) -> None:
         """A flow that starts without a code: on record at once, without a notification."""
@@ -377,7 +401,8 @@ class DiscordNotifier:
         it. Raises when it can't be delivered; the broker tries again."""
         if not self.reachable():
             raise RuntimeError("not connected to Discord")
-        old, run.notify_ref = run.notify_ref, await self._send(self._flow_view(run))
+        view = self._flow_view(run)
+        old, run.notify_ref = run.notify_ref, await self._send_notifying(view, str(view.card.title))
         if old is not None:
             try:
                 await old.edit(view=CardView(moved_card(run)))
@@ -396,5 +421,4 @@ class DiscordNotifier:
         """Something the approver should know that belongs to no message, such as a flow a restart interrupted."""
         view = discord.ui.LayoutView(timeout=None)
         view.add_item(discord.ui.Container(discord.ui.TextDisplay(code_block(text, 1900)), accent_colour=COLORS[PROBLEM]))
-        assert self.channel is not None
-        await self.channel.send(view=view)
+        await self._send_notifying(view, text)

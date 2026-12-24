@@ -9,16 +9,16 @@ import unittest
 from discord.http import handle_message_parameters
 
 from approval_broker.audit import AuditLog
-from approval_broker.broker import Broker, FlowRun, Request, Status
+from approval_broker.broker import Broker, FlowRun, Request, Status, Unavailable
 from approval_broker.commands import plan_action, plan_raw
-from approval_broker.discord_bot import COLORS, CardView, ConfirmView, DiscordNotifier, LABEL_FITS, Layout, TotpModal, code_block, fold_label, plain
+from approval_broker.discord_bot import COLORS, CardView, ConfirmView, DiscordNotifier, LABEL_FITS, Layout, TotpModal, code_block, fold_label, notification_text, plain
 from approval_broker.executor import ExecResult
 from approval_broker.flows import plan_flow
 from approval_broker.messages import ASKS, PROBLEM, Answer, Card, Field, Literal, Section, Title, flow_card, headline, request_card
 from approval_broker.totp import TotpGuard, decode_secret, totp
 
 from .helpers import SECRET, make_config
-from .test_accept import EXTRA, FLOW, FakeChannel
+from .test_accept import EXTRA, FLOW, FakeChannel, FakeMessage
 from .test_flows import ACTIONS
 from .test_gates import GATED
 
@@ -257,8 +257,7 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
         await self.notifier.client.close()
 
     def view(self):
-        m = self.channel.messages[-1]
-        return (m.edits[-1] if m.edits else m.sent)["view"]
+        return self.channel.messages[-1].view
 
     async def press(self, label, view=None, user=APPROVER):
         view, i = view or self.view(), click(user)
@@ -376,9 +375,10 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
         await self.broker.submit({"action": "say", "params": {}, "reason": "r"}, "c")
         await self.broker.drain()
         await self.broker.submit({"action": "echo", "params": {"word": "x"}, "reason": "r"}, "c")
-        silent, asks = (m.sent for m in self.channel.messages)
-        self.assertEqual((silent["silent"], str(silent["view"].card.title), silent["view"].buttons), (True, "say", []))
-        self.assertFalse(asks.get("silent"))
+        silent, asks = self.channel.messages
+        self.assertEqual((silent.sent["silent"], str(silent.view.card.title), silent.view.buttons), (True, "say", []))
+        self.assertEqual(asks.sent, {"content": "echo: x"})  # plain text first: it's what the notification shows
+        self.assertEqual((asks.edits[0]["content"], len(asks.edits[0]["view"].buttons)), (None, 2))
         await self.press("Deny")
 
     async def test_show_everything_sends_the_full_text_privately(self):
@@ -389,9 +389,25 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"x" * 9000, kw["file"].fp.read())
         self.assertIn("not an approver", (await self.press("Show everything", view, user=666)).sent[0][0])
 
+    async def test_a_message_that_gets_no_buttons_is_removed_and_the_request_fails(self):
+        FakeMessage.fail_edits = True
+        try:
+            with self.assertRaises(Unavailable):
+                await self.broker.submit({"action": "echo", "params": {"word": "x"}, "reason": "r"}, "c")
+        finally:
+            FakeMessage.fail_edits = False
+        self.assertTrue(self.channel.messages[0].deleted)
+        self.assertEqual([r.status for r in self.broker.requests.values()], [Status.ERROR])
+
+    async def test_a_notification_cannot_mention_anyone(self):
+        got = notification_text("a_b: <@1> @everyone\n" + "x" * 500)
+        self.assertTrue(got.startswith("a_b: <\u200b@\u200b1> @\u200beveryone x"))
+        self.assertLess(len(got), 210)
+
     async def test_a_notice_is_red(self):
         await self.notifier.notice("⚠ Flow x was interrupted")
-        view = self.channel.messages[-1].sent["view"]
+        self.assertEqual(self.channel.messages[-1].sent, {"content": "⚠ Flow x was interrupted"})
+        view = self.view()
         self.assertEqual(view.to_components()[0]["accent_color"], COLORS[PROBLEM].value)
 
 
@@ -406,9 +422,9 @@ class AcceptButtonTests(unittest.IsolatedAsyncioTestCase):
         while run.gate is None:
             await asyncio.sleep(0.005)
         self.broker.answer_gate(run.id, "go", "accept", "fine")
-        while len(self.notifier.channel.messages) < 2:
+        while len(self.notifier.channel.messages) < 2 or not self.notifier.channel.messages[1].edits:
             await asyncio.sleep(0.005)
-        return run, self.notifier.channel.messages[1].sent["view"]
+        return run, self.notifier.channel.messages[1].view
 
     async def test_accept_with_code_and_deny(self):
         for label, status in (("Accept with code", Status.SUCCEEDED), ("Deny", Status.DENIED)):
