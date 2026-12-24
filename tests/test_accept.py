@@ -17,7 +17,8 @@ from approval_broker.audit import AuditLog
 from approval_broker.broker import Broker, DecisionError, RateLimited, Status
 from approval_broker.commands import RequestError
 from approval_broker.config import ConfigError
-from approval_broker.discord_bot import DiscordNotifier, FlowRunningView, render_flow_embed
+from approval_broker.discord_bot import DiscordNotifier
+from approval_broker.messages import ASKS, CALM, flow_card
 from approval_broker.flows import plan_flow
 from approval_broker.totp import TotpGuard, totp
 
@@ -483,34 +484,48 @@ class AcceptTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_message(self):
         run = await self.deploy()
-        waiting = render_flow_embed(run)
-        self.assertIn("Only read-only steps run until this flow is accepted", waiting.footer.text)
-        self.assertEqual([b.label for b in FlowRunningView(self.broker, run.id).children], ["Abort…"])
+        waiting = flow_card(run)
+        self.assertEqual((waiting.attention, [a.label for a in waiting.answers]), (CALM, ["Abort…"]))
+        self.assertIn("Only read-only steps run until this flow is accepted", waiting.text())
+        self.assertNotIn("Changes: nothing", waiting.text())
         await self.to_human(run)
-        embed = render_flow_embed(run)
-        self.assertTrue(embed.title.startswith("Accept flow"))
-        self.assertTrue(embed.description.startswith("**Output of step preview** (from the broker, not the agent)\n```\ngpu-01: 2 changes"))
-        self.assertIn("written by the agent, not verified", embed.fields[0].name)
-        self.assertIn("two changes, as expected", embed.fields[0].value)
-        self.assertIn("✓ `requester` (required): accept, answered", embed.fields[1].value)
-        self.assertIn("⏸ `boss` (required): waiting", embed.fields[1].value)
-        self.assertIn("it stops", embed.fields[1].value)
-        self.assertNotIn("look host=gpu-01", embed.description)  # only what is still to run
-        self.assertIn("svc op=stop host=gpu-01 unit=a.service", embed.description)  # everything the code covers
-        self.assertIn("svc op=start host=gpu-01 unit=a.service", embed.description)  # the failure path too
-        self.assertIn(run.plan.fingerprint, " ".join(f.value for f in embed.fields))
-        for f in embed.fields:
-            self.assertLessEqual(len(f.value), 1024)
-        self.assertEqual([b.label for b in FlowRunningView(self.broker, run.id).children], ["Accept with code", "Deny"])
+        card = flow_card(run)
+        self.assertEqual((card.attention, card.state), (ASKS, ""))  # the buttons say it
+        self.assertEqual([(a.label, a.takes_code) for a in card.answers], [("Accept with code", True), ("Deny", False)])
+        summary, details = card.sections
+        self.assertEqual((summary.name, details.name), ("Summary", "Details"))
+        blocks = {b.name: b for b in summary.blocks}
+        self.assertIn("gpu-01: 2 changes", blocks["Output of step preview:"].text)
+        self.assertIn("two changes, as expected", blocks["Requester's note:"].text)
+        self.assertEqual(blocks["Expires at"].at, run.gate["review_deadline"])
+        text = card.text()
+        self.assertIn("requester (required): accept, answered", text)
+        self.assertIn("boss (required): no answer yet", text)
+        self.assertNotIn("look host=gpu-01", text)  # only what is still to run
+        self.assertIn("svc op=stop host=gpu-01 unit=a.service", text)  # everything the code covers
+        self.assertIn("svc op=start host=gpu-01 unit=a.service", text)  # the failure path too
+        self.assertIn(run.plan.fingerprint, text)
         self.broker.deny_accept(run.id, "go", APPROVER)
         await self.broker.drain()
-        self.assertIn("nothing was changed", " ".join(f.value for f in render_flow_embed(run).fields))
+        self.assertIn("nothing was changed", flow_card(run).state)
+        self.assertEqual(flow_card(run).attention, CALM)
+
+    async def test_what_the_preview_marks_is_always_visible(self):
+        run = await self.deploy()
+        await self.to_human(run)
+        run.gate["show"]["text"] = "\n".join(["gpu-01  ⚠sudo packages", "gpu-02  files", "⚠ = sudo or SSH"])
+        self.assertEqual(flow_card(run).warnings, ("gpu-01 ⚠sudo packages",))
+        run.gate["show"]["text"] = "\n".join(f"vm-{n} ⚠ssh" for n in range(9))
+        self.assertEqual(flow_card(run).warnings[-1], "6 more marked lines are in Summary")
+        self.broker.deny_accept(run.id, "go", APPROVER)
 
     async def test_no_code_button_when_the_code_was_given_at_the_start(self):
         run = await self.soft()
         await self.to_human(run)
-        self.assertEqual([b.label for b in FlowRunningView(self.broker, run.id).children], ["Accept", "Deny"])
-        self.assertIn("it goes ahead", render_flow_embed(run).fields[1].value)
+        card = flow_card(run)
+        self.assertEqual([(a.label, a.takes_code) for a in card.answers], [("Accept", False), ("Deny", False)])
+        self.assertIn("Goes ahead without an answer at", card.text())
+        self.assertNotIn("Expires at", card.text())
         self.broker.deny_accept(run.id, "go", APPROVER)
 
     async def test_every_machine_is_listed_when_accepting(self):
@@ -518,17 +533,10 @@ class AcceptTests(unittest.IsolatedAsyncioTestCase):
         self.broker.cfg = make_config(extra=EXTRA + flow)[0]
         run = await self.deploy()
         await self.to_human(run)
-        text = render_flow_embed(run).description
+        text = flow_card(run).text()
         self.assertIn("For each machine, in order: gpu-01, gpu-02", text)  # the same steps: said once
         self.assertIn("svc op=stop", text)
         self.assertNotIn("pending", text)
-        run.reason, run.gate["show"]["text"] = "r" * 1000, "preview line\n" * 130
-        run.gate["answer"]["reason"] = "a" * 1000
-        embed = render_flow_embed(run)  # the longest message still fits, and keeps the output at the top
-        self.assertLessEqual(len(embed), 6000)
-        self.assertLessEqual(len(embed.description), 4096)
-        self.assertEqual(embed.description.count("```") % 2, 0)
-        self.assertGreater(embed.description.count("preview line"), 80)
         self.broker.deny_accept(run.id, "go", APPROVER)
 
 
@@ -570,15 +578,15 @@ class DiscordAcceptTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.005)
         first, second = notifier.channel.messages
         self.assertFalse(second.sent.get("silent"))  # this one notifies
-        self.assertEqual([b.label for b in second.sent["view"].children], ["Accept with code", "Deny"])
-        while not (first.edits and first.edits[-1]["view"] is None):
+        self.assertEqual([b.label for b in second.sent["view"].buttons], ["Accept with code", "Deny"])
+        while not (first.edits and not first.edits[-1]["view"].buttons):
             await asyncio.sleep(0.005)
-        self.assertIn("newer message", first.edits[-1]["embed"].description)
+        self.assertIn("newer message", first.edits[-1]["view"].card.state)
         broker.accept_flow(run.id, "go", APPROVER, totp(KEY, now))
         await broker.drain()
         self.assertEqual(run.status, Status.SUCCEEDED)
-        self.assertIsNone(second.edits[-1]["view"])
-        self.assertIn("SUCCEEDED", second.edits[-1]["embed"].fields[0].value)
+        last = second.edits[-1]["view"]
+        self.assertEqual((last.buttons, last.card.state), ([], "done"))
         await notifier.client.close()
 
     async def test_asking_while_disconnected_fails(self):

@@ -6,7 +6,7 @@ import unittest
 from approval_broker.audit import AuditLog
 from approval_broker.broker import Broker, Status
 from approval_broker.config import ConfigError
-from approval_broker.discord_bot import render_flow_embed
+from approval_broker.messages import flow_card
 from approval_broker.flows import plan_flow
 from approval_broker.totp import TotpGuard, totp
 
@@ -134,7 +134,7 @@ class StepHandlerBrokerTests(unittest.IsolatedAsyncioTestCase):
         ran = [(f["id"], f["status"], f["result"].stdout.strip()) for f in run.failure_steps]
         self.assertEqual(ran, [("rollback-b", "succeeded", "rollback host-b"), ("report", "succeeded", "hello report")])
         self.assertIn("because upgrade-b failed", run.failure_steps[0]["summary"])
-        self.assertIn("↳ ✓ because it failed: rollback", render_flow_embed(run).description)
+        self.assertIn("↳ ✓ because it failed: rollback", flow_card(run).text())
 
     async def test_success_runs_no_handlers(self):
         run = await self.run_fleet("0")
@@ -158,10 +158,7 @@ class GroupedMessageTests(unittest.TestCase):
         self.ok = lambda code=0: ExecResult(code, "", "", False, 1.0)
 
     def text(self):
-        return render_flow_embed(self.run).description
-
-    def fields(self):
-        return {f.name: f.value for f in render_flow_embed(self.run).fields}
+        return flow_card(self.run).text()
 
     def step(self, sid, status, start, end, code=0):
         self.run.steps[sid].update(status=status, result=self.ok(code), started_at=start, ended_at=end)
@@ -169,10 +166,10 @@ class GroupedMessageTests(unittest.TestCase):
     def test_approval_shows_the_steps_once_for_each_machine(self):
         from approval_broker.broker import FlowRun
         same = FlowRun("f0", plan_flow(self.cfg, "fleet", {"code_b": "0"}), "r", "c", "agent", 1e9, 1e9 + 600)
-        self.assertIn("For each machine, in order: host-a, host-b", render_flow_embed(same).description)
+        self.assertIn("For each machine, in order: host-a, host-b", flow_card(same).text())
         text = self.text()  # code_b = 1: the machines' steps differ, so each is listed
-        self.assertIn("host-a:\n  1 ⚠ checkpoint\n  2 ⚠ upgrade code=0", text)
-        self.assertIn("host-b:\n  1 ⚠ checkpoint\n  2 ⚠ upgrade code=1", text)
+        self.assertIn("    host-a:\n      1 ⚠ checkpoint\n      2 ⚠ upgrade code=0", text)
+        self.assertIn("    host-b:\n      1 ⚠ checkpoint\n      2 ⚠ upgrade code=1", text)
         self.assertIn("2 ⚠ upgrade code=", text)
         self.assertIn("If step 2 fails: rollback", text)
         self.assertNotIn("Machines", text)
@@ -189,7 +186,10 @@ class GroupedMessageTests(unittest.TestCase):
         self.assertIn("⏳ host-b  processing: step 2 of 2", text)
         self.assertIn("Now: host-b", text)
         self.assertIn("If step 2 fails: rollback", text)
-        self.assertIn("<t:1000:R>", self.fields()["Started"])
+        self.assertIn("Started at: 1970-01-01 00:16:40 UTC", text)
+        self.assertEqual(flow_card(self.run).attention, "")  # running needs nobody
+        self.run.current = "upgrade-b"
+        self.assertEqual(flow_card(self.run).state, "running: host-b (2 of 2)")
         self.assertNotIn("on failure: stop", text)
 
     def test_failure_names_the_machine_its_time_and_what_ran(self):
@@ -206,14 +206,15 @@ class GroupedMessageTests(unittest.TestCase):
         self.assertIn("Where it stopped: host-b", text)
         self.assertIn("✗ 2 ⚠ upgrade code=1   (exit 100)", text)
         self.assertIn("↳ ✓ because it failed: rollback", text)
-        self.assertEqual(self.fields()["Took"], "1m 50s in total")
+        self.assertIn("Took: 1m 50s", text)
+        self.assertEqual(flow_card(self.run).attention, "problem")
 
     def test_one_machine_flows_keep_the_step_list(self):
         from .test_flows import ACTIONS, FLOWS
         cfg, _ = make_config(extra=ACTIONS + FLOWS)
         from approval_broker.broker import FlowRun
         run = FlowRun("f2", plan_flow(cfg, "patch", {"host": "gpu-01", "code": "0"}), "r", "c", "agent", 1e9, 1e9 + 600)
-        text = render_flow_embed(run).description
+        text = flow_card(run).text()
         self.assertNotIn("Machines", text)
         self.assertIn("snap host=gpu-01", text)
 

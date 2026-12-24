@@ -15,7 +15,7 @@ from approval_broker.audit import AuditLog
 from approval_broker.broker import Broker, DecisionError, Status
 from approval_broker.commands import RequestError
 from approval_broker.config import ConfigError
-from approval_broker.discord_bot import render_flow_embed
+from approval_broker.messages import ASKS, CALM, flow_card
 from approval_broker.flows import plan_flow
 from approval_broker.totp import TotpGuard, totp
 
@@ -255,31 +255,31 @@ class GateBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.status, Status.ABORTED)
         self.assertEqual(run.steps["undo"]["status"], "waiting")
 
-    async def test_embed_while_paused_and_in_review(self):
+    async def test_card_while_paused_and_in_review(self):
         run = await self.start("try", host="gpu-01")
-        embed = render_flow_embed(run)
-        self.assertIn("Paused at evaluate", " ".join(f.name for f in embed.fields))
-        self.assertIn("⏸", embed.description)
+        card = flow_card(run)
+        self.assertEqual(card.attention, CALM)  # it's the agent's turn
+        self.assertIn("paused at evaluate", card.state)
+        self.assertIn("⏸", card.text())
+        self.assertEqual([a.id for a in card.answers][-1], "abort")
+        self.assertEqual({a.choice for a in card.answers if a.id == "choose"}, set(run.gate["choices"]))
         self.broker.answer_gate(run.id, "evaluate", "keep", "eval 92%")
-        embed = render_flow_embed(run)
-        self.assertIn("the agent chose `keep`", " ".join(f.name for f in embed.fields))
-        for f in embed.fields:
-            self.assertLessEqual(len(f.value), 1024)
+        card = flow_card(run)
+        self.assertEqual((card.attention, [a.id for a in card.answers]), (ASKS, ["allow", "deny-answer", "abort"]))
+        self.assertIn("the agent chose keep", card.state)
+        self.assertIn("eval 92%", card.text())
         self.broker.review_gate(run.id, "evaluate", True, APPROVER)
         await self.broker.drain()
-        self.assertIn("→ keep (agent, allowed by the approver)", render_flow_embed(run).description)
+        self.assertIn("→ keep (agent, allowed by the approver)", flow_card(run).text())
 
 
     async def test_the_gate_shows_an_earlier_steps_output(self):
         run = await self.start("shown")
         self.assertEqual(run.gate["show"], {"step": "preview", "text": "svc restart gpu-01 a.service"})
         self.assertEqual(run.gate_view()["show"]["step"], "preview")
-        embed = render_flow_embed(run)
-        field = next(f for f in embed.fields if f.name.startswith("Output of step preview"))
-        self.assertIn("(from the broker, not the agent)", field.name)
-        self.assertIn("svc restart gpu-01 a.service", field.value)
+        self.assertIn("Output of step preview:\n    svc restart gpu-01 a.service", flow_card(run).text())
         self.broker.answer_gate(run.id, "go", "apply", "the preview shows one change")
-        self.assertIn("Output of step preview", " ".join(f.name for f in render_flow_embed(run).fields))
+        self.assertIn("Output of step preview", flow_card(run).text())
         self.broker.review_gate(run.id, "go", True, APPROVER)
         await self.broker.drain()
         self.assertEqual(run.steps["go"]["choice"], "apply")
@@ -290,14 +290,6 @@ class GateBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker_mod.shown_output(ExecResult(0, "  \n", "", False, 0.1)), "(no output)")
         long = broker_mod.shown_output(ExecResult(0, "x" * 5000, "", False, 0.1))
         self.assertLessEqual(len(long), broker_mod.SHOW_LIMIT + 2)
-
-    async def test_a_long_flow_message_still_fits_discord(self):
-        from approval_broker.discord_bot import EMBED_LIMIT, fit_embed
-        import discord
-        embed = discord.Embed(title="t", description="```\n" + "step line\n" * 600 + "```")
-        embed.add_field(name="Reason", value="r" * 1000)
-        self.assertLessEqual(len(fit_embed(embed)), EMBED_LIMIT)
-        self.assertIn("shortened for Discord", embed.description)
 
 
 class GateClientTests(unittest.IsolatedAsyncioTestCase):
