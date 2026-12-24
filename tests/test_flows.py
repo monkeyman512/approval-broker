@@ -13,7 +13,7 @@ from approval_broker.audit import AuditLog
 from approval_broker.broker import Broker, DecisionError, RateLimited, Status
 from approval_broker.commands import RequestError
 from approval_broker.config import ConfigError
-from approval_broker.discord_bot import render_flow_embed
+from approval_broker.messages import ASKS, PROBLEM, flow_card
 from approval_broker.flows import plan_flow
 from approval_broker.totp import TotpGuard, totp
 
@@ -626,25 +626,24 @@ class FlowBrokerTests(unittest.IsolatedAsyncioTestCase):
         await self.broker.drain()
         self.assertEqual((await self.broker.wait_flow(run.id, 5)).status, Status.SUCCEEDED)
 
-    async def test_view_and_embed(self):
+    async def test_view_and_card(self):
         run = await self.flow("swap", host="gpu-01", code="1")
         view = run.view()
         self.assertEqual(view["kind"], "flow")
         self.assertEqual([s["revert"] for s in view["steps"]], ["inverse", "irreversible", "inverse", "inverse", "inverse", "none"])
-        embed = render_flow_embed(run)
-        self.assertIn("Flow request", embed.title)
-        self.assertIn("⚠ install host=gpu-01 code=0", embed.description)
-        self.assertIn("↺ svc op=stop host=gpu-01 unit=a.service", embed.description)
-        self.assertIn("on failure: undo the completed steps, newest first", embed.description)
-        self.assertLessEqual(len(embed), 6000)
-        for f in embed.fields:
-            self.assertLessEqual(len(f.value), 1024)
+        card = flow_card(run)
+        self.assertEqual((card.attention, [a.id for a in card.answers]), (ASKS, ["approve", "deny"]))
+        self.assertTrue(card.title.startswith("swap: "), card.title)
+        self.assertIn("⚠ install host=gpu-01 code=0", card.text())
+        self.assertIn("↺ svc op=stop host=gpu-01 unit=a.service", card.text())
+        self.assertIn("on failure: undo the completed steps, newest first", card.text())
         self.broker.approve_flow(run.id, APPROVER, totp(KEY, self.now[0]))
         await self.broker.drain()
-        done = render_flow_embed(run)
-        self.assertIn("Finished: failed", done.footer.text)  # not "Abort lets the running step finish"
-        self.assertIn("✗", done.description)
-        self.assertIn("revert stop-a", done.description)
+        done = flow_card(run)
+        self.assertEqual((done.attention, done.answers), (PROBLEM, ()))  # nothing left to answer
+        self.assertTrue(done.state.startswith("failed at "), done.state)
+        self.assertIn("✗", done.text())
+        self.assertIn("revert stop-a", done.text())
 
 
 if __name__ == "__main__":

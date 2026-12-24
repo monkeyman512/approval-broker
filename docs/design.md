@@ -32,14 +32,17 @@ A platform that takes approvals must have:
 
 A platform without these can still be used for notifications only.
 
+**Where things go:** `messages.py` decides what a message says. It turns a request or a flow into a `Card`: title, warnings,
+sections, possible answers, and whether it needs attention. `discord_bot.py` draws cards and passes the answers to the
+broker. Another platform is another module that does the same with the same cards.
+
 #### Where the code doesn't meet R1 yet
 
-As of v0.9.0. Fix a row when you change that part anyway, or when a second platform is chosen.
+As of v0.10.0. Fix a row when you change that part anyway, or when a second platform is chosen.
 
 | Part | Today |
 |---|---|
 | `broker.py` | Meets most of it: it talks to a `Notifier` interface and refuses a second answer. But approvers are integer Discord user IDs, and each request remembers one message on one platform |
-| `discord_bot.py` | What a message says and how Discord shows it are mixed in `render_embed` and `render_flow_embed` |
 | `config.py` | `[discord]` and `discord_token` are required. Approvers can only be listed as Discord IDs |
 | `cli.py` | Starts exactly one platform, always Discord. The broker doesn't start without it |
 | `selfupdate.py` | Posts its report to Discord directly, and its health check looks for "connected to Discord" in the log |
@@ -61,5 +64,5 @@ an answer. The full history is kept, in two places instead of one.
 | A waiting request stays easy to find, however many pre-approved ones run | Two places to look when following what happened |
 | The history can be muted separately | One more channel to set up and give the bot access to |
 
-**Look at it again** if requests still get buried once messages are more compact. If it's built, it should be optional, and
+**Look at it again** if requests still get buried with the compact messages of v0.10.0. If it's built, it should be optional, and
 fit R1: "history" is a kind of destination, not a Discord channel.

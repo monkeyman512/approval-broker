@@ -39,8 +39,9 @@ It is designed so that:
   broker host, commands run on that host's filesystem, which the agent can't
   touch at all.
 - **The agent's explanation can't pass itself off as the broker's text.** The
-  reason the agent gives is shown inside a code block labelled "written by
-  the agent, not verified", so it can't fake formatting, links, or mentions.
+  agent's own words appear only in code blocks, under "Justification given",
+  "Requester's note" or "The agent chose ...", so they can't fake formatting,
+  links, or mentions. The broker doesn't check whether they're true.
 - **One code can't approve twice.** Each request can be decided once. Each TOTP
   code works once, and a code can't be reused for a second request. Five wrong
   codes lock out approvals for 15 minutes. Replay and lockout state survive
@@ -60,6 +61,22 @@ It does **not** protect against:
   patched, and reachable only from the agent host.
 - **Someone with both your Discord account and your authenticator.**
 - **Discord seeing what you approve.** Request contents pass through Discord.
+
+## What a message looks like
+
+```
+service-restart: nginx · web-01
+[Approve] [Deny]
+▸ Summary     who asks, what it does, the justification given, when it expires
+▸ Details     the exact command, limits, fingerprint, IDs
+```
+
+- **Folded:** Summary and Details open with a tap. Once a message has nothing left to answer, it shrinks to one line
+  that opens. Pre-approved requests look like that from the start.
+- **Always visible:** the action and its target, and warnings: a free-form command (with the command itself), something
+  that can't be undone, and the lines an accept step's shown output marks with ⚠.
+- **Color is only for what needs attention:** orange asks for your answer, red is a problem. Everything else has none.
+- **Too long for Discord:** the message says so, and **Show everything** sends the full text as a file only you see.
 
 ## Two kinds of request
 
@@ -235,7 +252,7 @@ params = {host = "{host}"}
   ```
 
 **Discord:**
-- The approval message lists every step, its revert marker (↺ revertible, • read-only or transient,
+- The approval message lists, under Details, every step, its revert marker (↺ revertible, • read-only or transient,
   ⚠ irreversible) and the failure path.
 - One code approves the lot. The message is edited as the steps run.
 - **Abort** asks for confirmation in a reply only you see. The running step finishes first (killing an apt
@@ -290,8 +307,8 @@ when = {gate = "evaluate", choice = ["revert"]}
 - A denied answer takes `on_timeout`, so the flow never stops halfway.
 - Choosing a choice and Deny ask for confirmation, like Abort. No code is needed: every choice was in the plan
   you approved.
-- `show = "<step id>"` puts that earlier step's output in the gate's message, labelled as coming from the broker,
-  not the agent. Use it when you decide on what a step found, such as a preview of a change: you read the step's
+- `show = "<step id>"` puts that earlier step's output in the gate's message, as the broker captured it. Its
+  lines with a ⚠ are visible without opening the message (a legend that starts with `⚠ =` isn't one). Use it when you decide on what a step found, such as a preview of a change: you read the step's
   own output, not only the agent's summary of it.
 - Time spent waiting at a gate doesn't count against the flow's `timeout_minutes`.
 - Flows with gates can't be pre-approved, and a failure path can't contain a gate.
