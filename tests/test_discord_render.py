@@ -11,10 +11,10 @@ from discord.http import handle_message_parameters
 from approval_broker.audit import AuditLog
 from approval_broker.broker import Broker, FlowRun, Request, Status
 from approval_broker.commands import plan_action, plan_raw
-from approval_broker.discord_bot import COLORS, CardView, ConfirmView, DiscordNotifier, Layout, TotpModal, code_block, plain
+from approval_broker.discord_bot import COLORS, CardView, ConfirmView, DiscordNotifier, LABEL_FITS, Layout, TotpModal, code_block, fold_label, plain
 from approval_broker.executor import ExecResult
 from approval_broker.flows import plan_flow
-from approval_broker.messages import ASKS, PROBLEM, Answer, Card, Field, Literal, Section, flow_card, headline, request_card
+from approval_broker.messages import ASKS, PROBLEM, Answer, Card, Field, Literal, Section, Title, flow_card, headline, request_card
 from approval_broker.totp import TotpGuard, decode_secret, totp
 
 from .helpers import SECRET, make_config
@@ -153,13 +153,24 @@ class RenderTests(unittest.TestCase):
         self.assertFalse(Layout(request_card(self.req(plan, reason="r" * 1000), None)).shortened)
 
     def test_headline(self):
-        self.assertEqual(headline("restart", {"unit": "nginx", "guest": "web-01"}, ("web-01",)), "restart: nginx · web-01")
-        self.assertEqual(headline("check", {}), "check")
-        self.assertEqual(headline("status", {}, ("web-01",)), "status: web-01")
-        self.assertEqual(headline("deploy", {"sha": "0123456789abcdef" * 2 + "01234567"}, ("a", "b", "c")), "deploy: 01234567 · 3 machines")
+        self.assertEqual(str(headline("restart", {"unit": "nginx", "guest": "web-01"}, ("web-01",))), "restart: nginx · web-01")
+        self.assertEqual(str(headline("check", {})), "check")
+        self.assertEqual(str(headline("status", {}, ("web-01",))), "status: web-01")
+        self.assertEqual(str(headline("deploy", {"sha": "0123456789abcdef" * 2 + "01234567"}, ("a", "b", "c"))), "deploy: 01234567 · 3 machines")
+
+    def test_a_folded_header_is_never_cut_on_a_phone(self):
+        for title, state, want in (
+                (Title("service-status", "nginx", "web-01"), "", ("service-status: nginx · web-01", "")),
+                (Title("service-status", "nginx", "web-01"), "done", ("service-status: nginx · web-01", "done")),
+                (Title("service-status", "model.service", "gpu-node-01"), "", ("service-status: model.service", "gpu-node-01")),
+                (Title("service-status", "model.service", "gpu-node-01"), "failed", ("service-status: model.service", "gpu-node-01 · failed")),
+                (Title("service-status", "a-long-name.service", "web-01"), "", ("service-status", "a-long-name.service · web-01")),
+                (Title("snapshot-rollback-preview", "before-the-upgrade"), "", ("snapshot-rollback-preview", "before-the-upgrade"))):
+            self.assertEqual(fold_label(title, state), want)
+            self.assertLessEqual(len(want[0]), LABEL_FITS)
 
     def test_too_long_is_shortened_and_says_so(self):
-        card = Card("t", ASKS, sections=(Section("Summary", (Literal("Big", "line\n" * 2000), Field("After", "it"))),
+        card = Card(Title("t"), ASKS, sections=(Section("Summary", (Literal("Big", "line\n" * 2000), Field("After", "it"))),
                                          Section("Details", (Literal("Small", "s" * 150),))),
                     answers=DECIDE)
         view = CardView(card, None, "abc123")
@@ -366,12 +377,12 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
         await self.broker.drain()
         await self.broker.submit({"action": "echo", "params": {"word": "x"}, "reason": "r"}, "c")
         silent, asks = (m.sent for m in self.channel.messages)
-        self.assertEqual((silent["silent"], silent["view"].card.title, silent["view"].buttons), (True, "say", []))
+        self.assertEqual((silent["silent"], str(silent["view"].card.title), silent["view"].buttons), (True, "say", []))
         self.assertFalse(asks.get("silent"))
         await self.press("Deny")
 
     async def test_show_everything_sends_the_full_text_privately(self):
-        view = CardView(Card("t", ASKS, sections=(Section("Summary", (Literal("Big", "x" * 9000),)),), answers=DECIDE),
+        view = CardView(Card(Title("t"), ASKS, sections=(Section("Summary", (Literal("Big", "x" * 9000),)),), answers=DECIDE),
                         self.broker, "abc123")
         content, kw = (await self.press("Show everything", view)).sent[0]
         self.assertTrue(kw["ephemeral"])

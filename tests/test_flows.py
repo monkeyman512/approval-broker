@@ -633,7 +633,7 @@ class FlowBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([s["revert"] for s in view["steps"]], ["inverse", "irreversible", "inverse", "inverse", "inverse", "none"])
         card = flow_card(run)
         self.assertEqual((card.attention, [a.id for a in card.answers]), (ASKS, ["approve", "deny"]))
-        self.assertTrue(card.title.startswith("swap: "), card.title)
+        self.assertEqual(card.title.name, "swap")
         self.assertIn("⚠ install host=gpu-01 code=0", card.text())
         self.assertIn("↺ svc op=stop host=gpu-01 unit=a.service", card.text())
         self.assertIn("on failure: undo the completed steps, newest first", card.text())
