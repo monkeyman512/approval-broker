@@ -72,7 +72,7 @@ service-restart: nginx · web-01
 ```
 
 - **Folded:** Summary and Details open with a tap. Once a message has nothing left to answer, it shrinks to one line
-  that opens. Pre-approved requests look like that from the start.
+  that opens, with a second, smaller one if the header is long. Pre-approved requests look like that from the start.
 - **Always visible:** the action and its target, and warnings: a free-form command (with the command itself), something
   that can't be undone, and the lines an accept step's shown output marks with ⚠.
 - **Color is only for what needs attention:** orange asks for your answer, red is a problem. Everything else has none.

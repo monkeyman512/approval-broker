@@ -23,7 +23,7 @@ from collections.abc import Callable
 import discord
 
 from .broker import Broker, DecisionError, FlowRun, Request
-from .messages import ASKS, PROBLEM, Answer, Block, Card, Field, Literal, When, flow_card, moved_card, request_card
+from .messages import ASKS, PROBLEM, Answer, Block, Card, Field, Literal, Title, When, flow_card, moved_card, request_card
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ COLORS = {ASKS: discord.Color.orange(), PROBLEM: discord.Color.red()}  # nothing
 STYLES = {"yes": discord.ButtonStyle.success, "no": discord.ButtonStyle.danger, "neutral": discord.ButtonStyle.primary}
 ABORT_CONFIRM_SECONDS = 30
 TEXT_LIMIT = 3800  # Discord allows 4000 characters of text in a message; the rest is room for markup
+LABEL_FITS = 32  # Discord cuts a fold's label to one line: about 36 characters on a phone, fewer in a colored box
 MIN_LITERAL = 200  # a text that has to be shortened keeps at least this much
 LOCKED = "Approvals are locked out after repeated bad codes."
 
@@ -84,6 +85,16 @@ class Fold(discord.ui.Item):
                                        "components": [{"type": 10, "content": text}]} for label, below, text in self.items]}
 
 
+def fold_label(title: Title, state: str = "") -> tuple[str, str]:
+    """(label, the smaller text below it, which gets two lines). What doesn't fit in the label moves below it."""
+    label, below = str(title), ""
+    if len(label) > LABEL_FITS and title.where:
+        label, below = str(Title(title.name, title.what)), title.where
+    if len(label) > LABEL_FITS and title.what:
+        label, below = title.name, " · ".join(x for x in (title.what, title.where) if x)
+    return label, " · ".join(x for x in (below, state) if x)
+
+
 def _draw(block: Block, limit: int) -> str:
     if isinstance(block, Field):
         return f"**{plain(block.name)}** {plain(block.value)}"
@@ -99,7 +110,7 @@ class Layout:
 
     def __init__(self, card: Card) -> None:
         self.card = card
-        self.head = "\n".join([f"**{plain(card.title, 200)}**"] + ([f"-# {plain(card.state)}"] if card.state else [])
+        self.head = "\n".join([f"**{plain(str(card.title), 200)}**"] + ([f"-# {plain(card.state)}"] if card.state else [])
                               + [f"⚠ {plain(w)}" for w in card.warnings])
         blocks = [*card.lead, *(b for s in card.sections for b in s.blocks)]
         limits = {id(b): max(1, len(b.text)) for b in blocks if isinstance(b, Literal)}
@@ -145,7 +156,7 @@ class CardView(discord.ui.LayoutView):
         else:  # nothing to answer: one line that opens
             text = "\n".join([*(f"⚠ {plain(w)}" for w in card.warnings), *([layout.lead] if layout.lead else []),
                               *(text for _, text in layout.sections)])
-            parts.append(Fold((card.title, card.state, text)))
+            parts.append(Fold((*fold_label(card.title, card.state), text)))
         color = COLORS.get(card.attention)
         if color is None and not card.answers:
             for p in parts:

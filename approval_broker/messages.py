@@ -79,8 +79,21 @@ class Answer:
 
 
 @dataclass(frozen=True)
+class Title:
+    """"service-restart: nginx · web-01". In parts, so that a platform with little room can put them on two lines."""
+
+    name: str  # the action or flow
+    what: str = ""  # its parameters
+    where: str = ""  # the machine or machines
+
+    def __str__(self) -> str:
+        tail = " · ".join(x for x in (self.what, self.where) if x)
+        return f"{self.name}: {tail}" if tail else self.name
+
+
+@dataclass(frozen=True)
 class Card:
-    title: str
+    title: Title
     attention: str = CALM
     state: str = ""  # what it's doing or how it ended; empty when the answers or the lack of them say it already
     warnings: tuple[str, ...] = ()
@@ -90,7 +103,7 @@ class Card:
 
     def text(self) -> str:
         """All of it as plain text, nothing shortened."""
-        out = [self.title] + ([self.state] if self.state else []) + [f"⚠ {w}" for w in self.warnings]
+        out = [str(self.title)] + ([self.state] if self.state else []) + [f"⚠ {w}" for w in self.warnings]
         out += [_block_text(b) for b in self.lead]
         for s in self.sections:
             out += ["", f"=== {s.name} ==="] + [_block_text(b) for b in s.blocks]
@@ -114,12 +127,9 @@ def _short_value(value: str) -> str:
     return value if len(value) <= 40 else value[:39] + "…"
 
 
-def headline(name: str, params: dict[str, str], targets: tuple[str, ...] = ()) -> str:
-    """"service-restart: nginx · web-01": what it does, with what, and on which machine."""
+def headline(name: str, params: dict[str, str], targets: tuple[str, ...] = ()) -> Title:
     where = ", ".join(targets) if len(targets) <= 2 else f"{len(targets)} machines"
-    what = ", ".join(_short_value(v) for v in params.values() if v not in targets)
-    tail = " · ".join(x for x in (what, where) if x)
-    return f"{name}: {tail}" if tail else name
+    return Title(name, ", ".join(_short_value(v) for v in params.values() if v not in targets), where)
 
 
 def _worded(word: str, note: str) -> str:
@@ -131,7 +141,7 @@ def request_card(req: Request, spec: ActionSpec | None) -> Card:
     """spec: the action's entry in the config (None for a free-form command)."""
     plan, pending = req.plan, req.status is Status.PENDING
     target = PLACEHOLDER_RE.sub(lambda m: plan.params.get(m.group(1), ""), spec.target) if spec else ""
-    title = headline(plan.action, plan.params, (target,) if target else ()) if plan.kind == "action" else "free-form command"
+    title = headline(plan.action, plan.params, (target,) if target else ()) if plan.kind == "action" else Title("free-form command")
     code = req.result.exit_code if req.result else None
     state = {
         Status.PENDING: "", Status.APPROVED: "running", Status.RUNNING: "running",
